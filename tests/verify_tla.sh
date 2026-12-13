@@ -19,12 +19,15 @@ SPECS=(
     DistributedShardAndPoolDecommission
     ReplicationAndEventOutbox
     StsSessionAndKmsEnvelope
+    RaftMetadataConsensus
+    StreamingMultipartAndRangeRead
+    OutboxRetryAndRateLimitSafety
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kfs-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KFS Formal Verification Suite (9 TLA+ Specs / 31 Invariants, base=$BASE_REF) ==="
+echo "=== KFS Formal Verification Suite (12 TLA+ Specs / 41 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -137,13 +140,45 @@ INVARIANT KmsUnreachableFailsClosed
 INVARIANT TamperedKmsEnvelopeFailsClosed
 CFG
 
+cat > "$TMP_CFGS/RaftMetadataConsensus.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Nodes = {n1, n2, n3}
+    MaxTerm = 2
+    MaxLogLen = 3
+    Cmds = {c1, c2}
+INVARIANT ElectionSafety
+INVARIANT LogMatching
+INVARIANT LeaderCompleteness
+INVARIANT StateMachineSafety
+CFG
+
+cat > "$TMP_CFGS/StreamingMultipartAndRangeRead.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Parts = {p1, p2, p3}
+INVARIANT CompleteOnlyWithAllPartsPresent
+INVARIANT PartGCRespectsActiveRefs
+INVARIANT RangeReadMatchesExactBytes
+CFG
+
+cat > "$TMP_CFGS/OutboxRetryAndRateLimitSafety.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    MaxAttempts = 5
+    Capacity = 5
+INVARIANT NoDuplicateSuccessDelivery
+INVARIANT DeadLetterOnlyAtMaxAttempts
+INVARIANT RateLimitBucketNeverNegative
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 31 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 41 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -274,9 +309,49 @@ run_mutant "StsSessionAndKmsEnvelope / TamperedKmsEnvelopeFailsClosed" \
     specs/tla/StsSessionAndKmsEnvelope.tla specs/tla/StsSessionAndKmsEnvelope.cfg 99 \
     'IF kmsOnline /\ ~kmsTampered' 'IF kmsOnline'
 
+run_mutant "RaftMetadataConsensus / ElectionSafety" \
+    specs/tla/RaftMetadataConsensus.tla specs/tla/RaftMetadataConsensus.cfg 68 \
+    'Cardinality(votesGranted[n]) >= Quorum' 'Cardinality(votesGranted[n]) >= 1'
+
+run_mutant "RaftMetadataConsensus / LogMatching" \
+    specs/tla/RaftMetadataConsensus.tla specs/tla/RaftMetadataConsensus.cfg 88 \
+    'Append(log[f], log[l][prevIdx + 1])' 'Append(log[f], [term |-> log[l][prevIdx + 1].term, cmd |-> "CORRUPT"])'
+
+run_mutant "RaftMetadataConsensus / LeaderCompleteness" \
+    specs/tla/RaftMetadataConsensus.tla specs/tla/RaftMetadataConsensus.cfg 58 \
+    'LogUpToDate(cand, voter)' 'TRUE'
+
+run_mutant "RaftMetadataConsensus / StateMachineSafety" \
+    specs/tla/RaftMetadataConsensus.tla specs/tla/RaftMetadataConsensus.cfg 104 \
+    'Cardinality({n \in Nodes : Len(log[n]) >= idx /\ log[n][idx] = log[l][idx]}) >= Quorum' 'TRUE'
+
+run_mutant "StreamingMultipartAndRangeRead / CompleteOnlyWithAllPartsPresent" \
+    specs/tla/StreamingMultipartAndRangeRead.tla specs/tla/StreamingMultipartAndRangeRead.cfg 45 \
+    'stagedParts = Parts' 'TRUE'
+
+run_mutant "StreamingMultipartAndRangeRead / PartGCRespectsActiveRefs" \
+    specs/tla/StreamingMultipartAndRangeRead.tla specs/tla/StreamingMultipartAndRangeRead.cfg 76 \
+    'p \notin committedParts' 'TRUE'
+
+run_mutant "StreamingMultipartAndRangeRead / RangeReadMatchesExactBytes" \
+    specs/tla/StreamingMultipartAndRangeRead.tla specs/tla/StreamingMultipartAndRangeRead.cfg 58 \
+    "lastReadComplete' = TRUE" "lastReadComplete' = FALSE"
+
+run_mutant "OutboxRetryAndRateLimitSafety / NoDuplicateSuccessDelivery" \
+    specs/tla/OutboxRetryAndRateLimitSafety.tla specs/tla/OutboxRetryAndRateLimitSafety.cfg 39 \
+    'status = "Pending"' 'status /= "DeadLetter"'
+
+run_mutant "OutboxRetryAndRateLimitSafety / DeadLetterOnlyAtMaxAttempts" \
+    specs/tla/OutboxRetryAndRateLimitSafety.tla specs/tla/OutboxRetryAndRateLimitSafety.cfg 46 \
+    'nextAtt >= MaxAttempts' 'TRUE'
+
+run_mutant "OutboxRetryAndRateLimitSafety / RateLimitBucketNeverNegative" \
+    specs/tla/OutboxRetryAndRateLimitSafety.tla specs/tla/OutboxRetryAndRateLimitSafety.cfg 51 \
+    'IF tokens > 0' 'IF TRUE'
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 9 TLA+ SPECS / 31 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 31/31 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 12 TLA+ SPECS / 41 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 41/41 MUTANTS + 0 ESCAPE HATCHES) ==="

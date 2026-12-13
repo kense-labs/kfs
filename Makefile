@@ -2,7 +2,7 @@ K ?= /Volumes/GXF-Q-8T/kense/kcl/build/k
 JAVA_BIN ?= /opt/homebrew/opt/openjdk/bin
 TLA_SKILL ?= /Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design
 
-.PHONY: lock audit test build linux-c e2e orbstack-e2e verify bench all clean
+.PHONY: lock audit test build linux-c e2e orbstack-e2e orbstack-ga-e2e verify bench all clean
 
 lock:
 	$(K) lock
@@ -26,6 +26,9 @@ e2e: build
 
 orbstack-e2e: linux-c
 	bash tests/run_orbstack_vm_e2e.sh
+
+orbstack-ga-e2e: linux-c
+	bash tests/run_orbstack_ga_e2e.sh
 
 verify:
 	PATH="$(JAVA_BIN):$$PATH" DMOKA_TLA_SCRIPTS="$(TLA_SKILL)/scripts" bash tests/verify_tla.sh

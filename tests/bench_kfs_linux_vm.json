@@ -1,50 +1,50 @@
 {
-  "binary_bytes": 1215280,
-  "binary_kib": 1186.8,
+  "binary_bytes": 1356208,
+  "binary_kib": 1324.4,
   "erasure_geometry": "RS(2+2) + Default SSE-S3 + SigV4",
-  "cold_start_ms": 7.64,
-  "idle_rss_mib": 24.28,
-  "peak_rss_mib": 27.84,
+  "cold_start_ms": 7.78,
+  "idle_rss_mib": 24.41,
+  "peak_rss_mib": 26.16,
   "put_4k_rs22_sse": {
     "ops": 100,
-    "qps": 2627.2,
-    "p50_ms": 0.364,
-    "p99_ms": 0.618
+    "qps": 2556.1,
+    "p50_ms": 0.377,
+    "p99_ms": 0.586
   },
   "get_4k_rs22_sse": {
     "ops": 300,
-    "qps": 3876.5,
-    "p50_ms": 0.252,
-    "p99_ms": 0.412
+    "qps": 3502.1,
+    "p50_ms": 0.273,
+    "p99_ms": 0.46
   },
   "head_4k": {
     "ops": 300,
-    "qps": 9875.9,
-    "p50_ms": 0.105,
-    "p99_ms": 0.179
+    "qps": 7711.3,
+    "p50_ms": 0.124,
+    "p99_ms": 0.255
   },
   "list_100_objs": {
     "ops": 50,
-    "qps": 4818.2,
-    "p50_ms": 0.197,
-    "p99_ms": 0.405
+    "qps": 3475.3,
+    "p50_ms": 0.272,
+    "p99_ms": 1.018
   },
   "put_64k_rs22_sse": {
     "ops": 40,
-    "qps": 282.7,
-    "p50_ms": 3.415,
-    "p99_ms": 5.075
+    "qps": 259.0,
+    "p50_ms": 3.768,
+    "p99_ms": 5.477
   },
   "get_64k_rs22_sse": {
     "ops": 100,
-    "qps": 396.5,
-    "p50_ms": 2.465,
-    "p99_ms": 3.875
+    "qps": 375.7,
+    "p50_ms": 2.456,
+    "p99_ms": 4.871
   },
   "concurrent_4t_get_4k": {
     "ops": 400,
-    "qps": 5019.9,
-    "p50_ms": 0.74,
-    "p99_ms": 1.397
+    "qps": 4681.2,
+    "p50_ms": 0.806,
+    "p99_ms": 1.5
   }
 }

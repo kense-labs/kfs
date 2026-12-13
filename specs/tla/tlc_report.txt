@@ -1,4 +1,4 @@
-=== KFS Formal Verification Suite (9 TLA+ Specs / 31 Invariants, base=4e8e6784f01e) ===
+=== KFS Formal Verification Suite (12 TLA+ Specs / 41 Invariants, base=4e8e6784f01e) ===
 
 --- [1/5] Code Anchor Verification (anchors.sh) ---
 [ErasureQuorumAndHeal]
@@ -18,6 +18,12 @@ ANCHORS OK
 [ReplicationAndEventOutbox]
 ANCHORS OK
 [StsSessionAndKmsEnvelope]
+ANCHORS OK
+[RaftMetadataConsensus]
+ANCHORS OK
+[StreamingMultipartAndRangeRead]
+ANCHORS OK
+[OutboxRetryAndRateLimitSafety]
 ANCHORS OK
 
 --- [2/5] Exhaustive TLC Verification (Base Size) ---
@@ -45,7 +51,7 @@ reason: 50 distinct states, every action enabled, checks hold: CompleteAndAbortM
 [ObjectLockWORM — base]
 checks: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
 deadlock check: on
-states: 434 generated, 90 distinct, 0 left on queue, depth 7
+states: 434 generated, 90 distinct, 0 left on queue, depth 8
 actions (times enabled): AttemptDelete=42 Done=9 SetLegalHold=64 TickClock=63 UpdateRetention=252
 VERDICT: PASS
 reason: 90 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
@@ -73,7 +79,7 @@ reason: 39 distinct states, every action enabled, checks hold: AlwaysAtLeastOneA
 [ReplicationAndEventOutbox — base]
 checks: TargetNeverExceedsSourceSeq DeletedObjectNeverResurrected OutboxMatchesMutationsAndNeverOverDelivers
 deadlock check: on
-states: 125 generated, 59 distinct, 0 left on queue, depth 9
+states: 125 generated, 59 distinct, 0 left on queue, depth 8
 actions (times enabled): DeliverOutboxEvent=41 Done=5 ReplicateLatest=42 SourceDelete=13 SourcePut=23
 VERDICT: PASS
 reason: 59 distinct states, every action enabled, checks hold: TargetNeverExceedsSourceSeq DeletedObjectNeverResurrected OutboxMatchesMutationsAndNeverOverDelivers
@@ -84,6 +90,27 @@ states: 1409 generated, 259 distinct, 0 left on queue, depth 9
 actions (times enabled): AdvanceClock=203 AuthenticateSts=259 DecryptKmsObject=185 Done=165 IssueStsSession=42 PutKmsObject=37 RevokeStsSession=147 TamperKmsEnvelope=111 ToggleKmsHealth=259
 VERDICT: PASS
 reason: 259 distinct states, every action enabled, checks hold: ExpiredOrRevokedStsNeverAuthenticates KmsUnreachableFailsClosed TamperedKmsEnvelopeFailsClosed
+[RaftMetadataConsensus — base]
+checks: ElectionSafety LogMatching LeaderCompleteness StateMachineSafety
+deadlock check: on
+states: 748339 generated, 113532 distinct, 0 left on queue, depth 19
+actions (times enabled): BecomeLeader=14934 ClientPropose=29820 Done=465486 FollowerAdvanceCommit=55932 GrantVote=36360 LeaderAdvanceCommit=40332 ReplicateEntry=77652 StartElection=27822
+VERDICT: PASS
+reason: 113532 distinct states, every action enabled, checks hold: ElectionSafety LogMatching LeaderCompleteness StateMachineSafety
+[StreamingMultipartAndRangeRead — base]
+checks: CompleteOnlyWithAllPartsPresent PartGCRespectsActiveRefs RangeReadMatchesExactBytes
+deadlock check: on
+states: 19 generated, 10 distinct, 0 left on queue, depth 7
+actions (times enabled): CompleteComposite=1 DeleteComposite=2 Done=1 GcUnreferencedPart=4 StreamRangeRead=6 UploadPart=4
+VERDICT: PASS
+reason: 10 distinct states, every action enabled, checks hold: CompleteOnlyWithAllPartsPresent PartGCRespectsActiveRefs RangeReadMatchesExactBytes
+[OutboxRetryAndRateLimitSafety — base]
+checks: NoDuplicateSuccessDelivery DeadLetterOnlyAtMaxAttempts RateLimitBucketNeverNegative
+deadlock check: on
+states: 211 generated, 56 distinct, 0 left on queue, depth 9
+actions (times enabled): ConsumeRequest=56 Done=32 RefillTokens=42 RetryDelivery=24 ToggleWebhook=56
+VERDICT: PASS
+reason: 56 distinct states, every action enabled, checks hold: NoDuplicateSuccessDelivery DeadLetterOnlyAtMaxAttempts RateLimitBucketNeverNegative
 
 --- [3/5] Exhaustive TLC Verification (+1 Larger Size) ---
 [ErasureQuorumAndHeal — +1 size]
@@ -117,7 +144,7 @@ actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=156 Done=64 Finis
 VERDICT: PASS
 reason: 170 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
 [DistributedShardAndPoolDecommission — +1 size]
-states: 5352 generated, 917 distinct, 0 left on queue, depth 10
+states: 5352 generated, 917 distinct, 0 left on queue, depth 11
 actions (times enabled): Done=1914 ExpandPool=210 MigrateObject=846 PutObjectOnPool=1212 RetirePool=323 StartDecommission=846
 VERDICT: PASS
 reason: 917 distinct states, every action enabled, checks hold: AlwaysAtLeastOneActivePool RetiredPoolHasNoObjects LiveObjectAlwaysOnValidPool MigrationNeverLosesData
@@ -131,8 +158,23 @@ states: 3352 generated, 602 distinct, 0 left on queue, depth 11
 actions (times enabled): AdvanceClock=518 AuthenticateSts=602 DecryptKmsObject=430 Done=400 IssueStsSession=105 PutKmsObject=86 RevokeStsSession=350 TamperKmsEnvelope=258 ToggleKmsHealth=602
 VERDICT: PASS
 reason: 602 distinct states, every action enabled, checks hold: ExpiredOrRevokedStsNeverAuthenticates KmsUnreachableFailsClosed TamperedKmsEnvelopeFailsClosed
+[RaftMetadataConsensus — +1 size]
+states: 7278019 generated, 984444 distinct, 0 left on queue, depth 22
+actions (times enabled): BecomeLeader=87654 ClientPropose=405612 Done=4339134 FollowerAdvanceCommit=631548 GrantVote=216840 LeaderAdvanceCommit=549228 ReplicateEntry=861012 StartElection=186990
+VERDICT: PASS
+reason: 984444 distinct states, every action enabled, checks hold: ElectionSafety LogMatching LeaderCompleteness StateMachineSafety
+[StreamingMultipartAndRangeRead — +1 size]
+states: 43 generated, 18 distinct, 0 left on queue, depth 9
+actions (times enabled): CompleteComposite=1 DeleteComposite=2 Done=1 GcUnreferencedPart=12 StreamRangeRead=14 UploadPart=12
+VERDICT: PASS
+reason: 18 distinct states, every action enabled, checks hold: CompleteOnlyWithAllPartsPresent PartGCRespectsActiveRefs RangeReadMatchesExactBytes
+[OutboxRetryAndRateLimitSafety — +1 size]
+states: 507 generated, 132 distinct, 0 left on queue, depth 13
+actions (times enabled): ConsumeRequest=132 Done=72 RefillTokens=110 RetryDelivery=60 ToggleWebhook=132
+VERDICT: PASS
+reason: 132 distinct states, every action enabled, checks hold: NoDuplicateSuccessDelivery DeadLetterOnlyAtMaxAttempts RateLimitBucketNeverNegative
 
---- [4/5] Able-to-Fail Mutant Proofs (All 31 Invariants) ---
+--- [4/5] Able-to-Fail Mutant Proofs (All 41 Invariants) ---
 [ErasureQuorumAndHeal / CommittedObjectAlwaysReadable]
 mutated line 48: IN IF Cardinality(online) >= 1
 reason: Invariant CommittedObjectAlwaysReadable is violated.
@@ -288,8 +330,58 @@ mutated line 99: /\ IF kmsOnline
 reason: Invariant TamperedKmsEnvelopeFailsClosed is violated.
 mutant: StsSessionAndKmsEnvelope.tla:99 'IF kmsOnline /\ ~kmsTampered' -> 'IF kmsOnline' : VIOLATION
 ABLE TO FAIL
+[RaftMetadataConsensus / ElectionSafety]
+mutated line 68: /\ Cardinality(votesGranted[n]) >= 1
+reason: Invariant ElectionSafety is violated.
+mutant: RaftMetadataConsensus.tla:68 'Cardinality(votesGranted[n]) >= Quorum' -> 'Cardinality(votesGranted[n]) >= 1' : VIOLATION
+ABLE TO FAIL
+[RaftMetadataConsensus / LogMatching]
+mutated line 88: THEN /\ log' = [log EXCEPT ![f] = Append(log[f], [term |-> log[l][prevIdx + 1].term, cmd |-> "CORRUPT"])]
+reason: Invariant LogMatching is violated.
+mutant: RaftMetadataConsensus.tla:88 'Append(log[f], log[l][prevIdx + 1])' -> 'Append(log[f], [term |-> log[l][prevIdx + 1].term, cmd |-> "CORRUPT"])' : VIOLATION
+ABLE TO FAIL
+[RaftMetadataConsensus / LeaderCompleteness]
+mutated line 58: /\ TRUE
+reason: Invariant LeaderCompleteness is violated.
+mutant: RaftMetadataConsensus.tla:58 'LogUpToDate(cand, voter)' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[RaftMetadataConsensus / StateMachineSafety]
+mutated line 104: /\ TRUE
+reason: Invariant LeaderCompleteness is violated.
+mutant: RaftMetadataConsensus.tla:104 'Cardinality({n \in Nodes : Len(log[n]) >= idx /\ log[n][idx] = log[l][idx]}) >= Quorum' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[StreamingMultipartAndRangeRead / CompleteOnlyWithAllPartsPresent]
+mutated line 45: /\ TRUE
+reason: Invariant CompleteOnlyWithAllPartsPresent is violated.
+mutant: StreamingMultipartAndRangeRead.tla:45 'stagedParts = Parts' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[StreamingMultipartAndRangeRead / PartGCRespectsActiveRefs]
+mutated line 76: /\ TRUE
+reason: Invariant CompleteOnlyWithAllPartsPresent is violated.
+mutant: StreamingMultipartAndRangeRead.tla:76 'p \notin committedParts' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[StreamingMultipartAndRangeRead / RangeReadMatchesExactBytes]
+mutated line 58: /\ lastReadComplete' = FALSE
+reason: Invariant RangeReadMatchesExactBytes is violated.
+mutant: StreamingMultipartAndRangeRead.tla:58 'lastReadComplete' = TRUE' -> 'lastReadComplete' = FALSE' : VIOLATION
+ABLE TO FAIL
+[OutboxRetryAndRateLimitSafety / NoDuplicateSuccessDelivery]
+mutated line 39: /\ status /= "DeadLetter"
+reason: Invariant NoDuplicateSuccessDelivery is violated.
+mutant: OutboxRetryAndRateLimitSafety.tla:39 'status = "Pending"' -> 'status /= "DeadLetter"' : VIOLATION
+ABLE TO FAIL
+[OutboxRetryAndRateLimitSafety / DeadLetterOnlyAtMaxAttempts]
+mutated line 46: /\ status' = IF TRUE THEN "DeadLetter" ELSE "Pending"
+reason: Invariant DeadLetterOnlyAtMaxAttempts is violated.
+mutant: OutboxRetryAndRateLimitSafety.tla:46 'nextAtt >= MaxAttempts' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[OutboxRetryAndRateLimitSafety / RateLimitBucketNeverNegative]
+mutated line 51: /\ IF TRUE
+reason: Invariant RateLimitBucketNeverNegative is violated.
+mutant: OutboxRetryAndRateLimitSafety.tla:51 'IF tokens > 0' -> 'IF TRUE' : VIOLATION
+ABLE TO FAIL
 
 --- [5/5] Escape-Hatch Audit (escape-hatches.sh 4e8e6784f01e) ---
 escape hatches: 0
 
-=== ALL 9 TLA+ SPECS / 31 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 31/31 MUTANTS + 0 ESCAPE HATCHES) ===
+=== ALL 12 TLA+ SPECS / 41 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 41/41 MUTANTS + 0 ESCAPE HATCHES) ===

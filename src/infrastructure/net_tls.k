@@ -433,8 +433,14 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
             if !ok || sz < 0 { return -1; }
             cp += nl + 2;
             if sz == 0 {
-                if cp + 2 > buf.len { return 0; }
-                consumed = cp + 2;
+                // Consume optional HTTP/1.1 chunked trailers (e.g. boto3 x-amz-checksum-crc32) up to empty CRLF
+                while true {
+                    let tnl = find(buf[cp..], "\r\n");
+                    if tnl < 0 { return 0; }
+                    cp += tnl + 2;
+                    if tnl == 0 { break; }
+                }
+                consumed = cp;
                 done_chunks = true;
                 break;
             }
@@ -444,6 +450,13 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
             cp += sz + 2;
         }
         if !done_chunks { return 0; }
+        if is_aws_chunked && body_bytes.len > 0 {
+            var decoded: u8[>..] = [];
+            if decode_aws_chunked(body_bytes[..], decoded) {
+                body_bytes.clear();
+                body_bytes.append(decoded[..]);
+            }
+        }
     } else {
         if buf.len < body_start + clen { return 0; }
         if clen > 0 {
