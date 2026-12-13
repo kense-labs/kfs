@@ -199,7 +199,12 @@ async fn http_call_async(method: const u8[:], url: const u8[:], extra_headers: c
     req_buf.append("\r\n");
     if req_body.len > 0 { req_buf.append(req_body); }
 
-    if !(await net::write_all_async(fd, req_buf[..], timeout_ms)) { resp_body_out.clear(); return -1; }
+    var woff: i64 = 0;
+    while woff < req_buf.len {
+        let wn = await net::write_async(fd, req_buf[woff..], timeout_ms);
+        if wn <= 0 { resp_body_out.clear(); return -1; }
+        woff += wn;
+    }
     var raw: u8[>..] = [];
     while raw.len < 268435456 {
         let n = await net::read_async(fd, raw, 65536, timeout_ms);
