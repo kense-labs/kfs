@@ -8,6 +8,7 @@ namespace enterprise_service;
 import std;
 import json;
 import base64;
+import crypto_tls;
 import kboot_ddd;
 import kboot_auth;
 import kboot_orm;
@@ -16,6 +17,7 @@ import src.domain.bucket_ctx;
 import src.domain.object_ctx;
 import src.domain.iam_ctx;
 import src.domain.enterprise_ctx;
+import src.domain.raft_ctx;
 import src.infrastructure.crypto_hash;
 import src.infrastructure.shard_store;
 import src.infrastructure.peer_rpc;
@@ -397,7 +399,87 @@ fn cmd_emit_object_event(db: const kboot_orm::Db&, bucket: const u8[:], key: con
             let _ = kboot_orm::sqlite_step(si);
             kboot_orm::sqlite_finalize(si);
         }
+        if st_str == "Pending" {
+            let sr, esr = kboot_orm::db_prepare(db,
+                "INSERT OR REPLACE INTO kfs_outbox_retry (event_id, next_retry_ms) VALUES (?, ?)");
+            if !kboot_ddd::is_err(esr) {
+                let _ = kboot_orm::sqlite_bind_text(sr, 1, eid[..]);
+                let _ = kboot_orm::sqlite_bind_int(sr, 2, now_m + raft_ctx::calc_outbox_backoff_ms(1));
+                let _ = kboot_orm::sqlite_step(sr);
+                kboot_orm::sqlite_finalize(sr);
+            }
+        }
     }
+}
+
+struct OutboxRetryItem {
+    id: u8[..63] = "",
+    url: u8[..511] = "",
+    payload: u8[..2047] = "",
+    status: u8[..31] = "",
+    attempts: i64 = 0,
+}
+
+// Persistent Exponential-Backoff Outbox Retry Worker.
+// Anchored in OutboxRetryAndRateLimitSafety.tla (`OutboxEventuallyDeliveredOrDeadLetter`, `NoDuplicateSuccessDelivery`).
+fn cmd_retry_event_outbox(db: const kboot_orm::Db&, now_ms: i64) -> i64 {
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT o.id, o.webhook_url, o.payload_json, o.status, o.attempts FROM kfs_event_outbox o LEFT JOIN kfs_outbox_retry r ON o.id = r.event_id WHERE o.status = 'Pending' AND (r.next_retry_ms IS NULL OR r.next_retry_ms <= ?) ORDER BY o.created_at_ms ASC LIMIT 32");
+    if kboot_ddd::is_err(err) { return 0; }
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, now_ms);
+    var items: OutboxRetryItem[>..] = [];
+    while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        var id: u8[>..] = []; bucket_service::col_str(stmt, 0, id);
+        var u: u8[>..] = []; bucket_service::col_str(stmt, 1, u);
+        var p: u8[>..] = []; bucket_service::col_str(stmt, 2, p);
+        var st: u8[>..] = []; bucket_service::col_str(stmt, 3, st);
+        let att = kboot_orm::sqlite_col_int(stmt, 4);
+        items.push(OutboxRetryItem {
+            id: kboot_ddd::clip(id[..], 63),
+            url: kboot_ddd::clip(u[..], 511),
+            payload: kboot_ddd::clip(p[..], 2047),
+            status: kboot_ddd::clip(st[..], 31),
+            attempts: att,
+        });
+    }
+    kboot_orm::sqlite_finalize(stmt);
+
+    var delivered_cnt: i64 = 0;
+    for i in items.len {
+        let it = items[i];
+        let http_st = peer_rpc::deliver_webhook_json(it.url[..], it.payload[..]);
+        let next_att = it.attempts + 1;
+        let next_st = raft_ctx::spec_outbox_next_status(it.status[..], next_att, http_st);
+        if next_st == "Delivered" { delivered_cnt += 1; }
+
+        let su, esu = kboot_orm::db_prepare(db,
+            "UPDATE kfs_event_outbox SET status = ?, attempts = ?, last_http_status = ?, updated_at_ms = ? WHERE id = ? AND status = 'Pending'");
+        if !kboot_ddd::is_err(esu) {
+            let _ = kboot_orm::sqlite_bind_text(su, 1, next_st);
+            let _ = kboot_orm::sqlite_bind_int(su, 2, next_att);
+            let _ = kboot_orm::sqlite_bind_int(su, 3, http_st);
+            let _ = kboot_orm::sqlite_bind_int(su, 4, now_ms);
+            let _ = kboot_orm::sqlite_bind_text(su, 5, it.id[..]);
+            let _ = kboot_orm::sqlite_step(su);
+            kboot_orm::sqlite_finalize(su);
+        }
+        if next_st == "Pending" {
+            let sr, esr = kboot_orm::db_prepare(db,
+                "INSERT OR REPLACE INTO kfs_outbox_retry (event_id, next_retry_ms) VALUES (?, ?)");
+            if !kboot_ddd::is_err(esr) {
+                let _ = kboot_orm::sqlite_bind_text(sr, 1, it.id[..]);
+                let _ = kboot_orm::sqlite_bind_int(sr, 2, now_ms + raft_ctx::calc_outbox_backoff_ms(next_att));
+                let _ = kboot_orm::sqlite_step(sr);
+                kboot_orm::sqlite_finalize(sr);
+            }
+        } else {
+            let sd, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_outbox_retry WHERE event_id = ?");
+            let _ = kboot_orm::sqlite_bind_text(sd, 1, it.id[..]);
+            let _ = kboot_orm::sqlite_step(sd);
+            kboot_orm::sqlite_finalize(sd);
+        }
+    }
+    return delivered_cnt;
 }
 
 fn qry_event_log_json(db: const kboot_orm::Db&, out: u8[>..]&) -> kboot_ddd::DomainError {
@@ -863,29 +945,134 @@ fn b64url_decode(src: const u8[:], out: u8[>..]&) -> bool {
     return base64::decode(out, std_b64[..]);
 }
 
-fn verify_oidc_jwt_hs256(token: const u8[:], secret: const u8[:], now_sec: i64,
-                         sub_out: u8[>..]&, role_out: u8[>..]&,
-                         policy_out: u8[>..]&) -> kboot_ddd::DomainError {
-    sub_out.clear(); role_out.clear(); policy_out.clear();
-    if secret.len < 8 {
-        return kboot_ddd::err_forbidden("OIDC JWT verification secret is not configured");
+// Encode a 32-byte unsigned big-endian integer as ASN.1 DER INTEGER
+fn der_push_uint32(raw32: const u8[:], out: u8[>..]&) {
+    var start: i64 = 0;
+    while start < 31 && raw32[start] == 0 { start += 1; }
+    let need_pad = (raw32[start] & 0x80) != 0;
+    let body_len = (32 - start) + (if need_pad { 1 } else { 0 });
+    out.push(0x02);
+    out.push(body_len as! u8);
+    if need_pad { out.push(0x00); }
+    out.append(raw32[start..32]);
+}
+
+// Convert IEEE P1363 64-byte ES256 (r || s) JWT signature to ASN.1 DER for Pure-K ECDSA P-256 verification.
+fn p1363_to_der_sig(raw64: const u8[:], der_out: u8[>..]&) -> bool {
+    der_out.clear();
+    if raw64.len != 64 { return false; }
+    var body: u8[>..] = [];
+    der_push_uint32(raw64[..32], body);
+    der_push_uint32(raw64[32..64], body);
+    der_out.push(0x30);
+    der_out.push(body.len as! u8);
+    der_out.append(body[..]);
+    return true;
+}
+
+// Extract P-256 JWK (x, y) either from inline "<x_b64u>.<y_b64u>" or by fetching a live JWKS URL!
+fn resolve_es256_pubkey(jwk_cfg: const u8[:], pub65_out: u8[>..]&) -> bool {
+    pub65_out.clear();
+    if jwk_cfg.len == 0 { return false; }
+    var xb: u8[..127] = "";
+    var yb: u8[..127] = "";
+    if starts_with(jwk_cfg, "http://") || starts_with(jwk_cfg, "https://") {
+        var jwks_body: u8[>..] = [];
+        let st = peer_rpc::http_call("GET", jwk_cfg, "", "", 4000, jwks_body);
+        if st != 200 { return false; }
+        var nodes: json::Node[>..] = []; var jbuf: u8[>..] = [];
+        let doc, jerr = json::parse(jwks_body[..], nodes, jbuf);
+        if jerr.len > 0 || !doc { return false; }
+        let keys = json::member(doc, "keys");
+        if !keys || !keys.first { return false; }
+        var cur = keys.first;
+        while cur {
+            let crv, _ = json::as_string(json::member(cur, "crv"));
+            let x, okx = json::as_string(json::member(cur, "x"));
+            let y, oky = json::as_string(json::member(cur, "y"));
+            if (crv == "P-256" || crv.len == 0) && okx && oky {
+                xb = kboot_ddd::clip(x, 127);
+                yb = kboot_ddd::clip(y, 127);
+                break;
+            }
+            cur .= cur.next;
+        }
+    } else {
+        let dot = find(jwk_cfg, ".");
+        if dot <= 0 || dot + 1 >= jwk_cfg.len { return false; }
+        xb = kboot_ddd::clip(jwk_cfg[..dot], 127);
+        yb = kboot_ddd::clip(jwk_cfg[dot + 1..], 127);
     }
+    if xb.len == 0 || yb.len == 0 { return false; }
+    var xraw: u8[>..] = [];
+    var yraw: u8[>..] = [];
+    if !b64url_decode(xb[..], xraw) || xraw.len != 32 { return false; }
+    if !b64url_decode(yb[..], yraw) || yraw.len != 32 { return false; }
+    pub65_out.push(0x04);
+    pub65_out.append(xraw[..]);
+    pub65_out.append(yraw[..]);
+    return true;
+}
+
+fn extract_jwt_alg(hdr_b64: const u8[:], alg_out: u8[..15]&) {
+    alg_out = "HS256";
+    var hdr_raw: u8[>..] = [];
+    if !b64url_decode(hdr_b64, hdr_raw) { return; }
+    var nodes: json::Node[>..] = []; var jbuf: u8[>..] = [];
+    let doc, jerr = json::parse(hdr_raw[..], nodes, jbuf);
+    if jerr.len > 0 || !doc { return; }
+    let a, ok = json::as_string(json::member(doc, "alg"));
+    if ok && a.len > 0 { alg_out = kboot_ddd::clip(a, 15); }
+}
+
+// Verify OIDC JWT supporting BOTH HS256 (HMAC-SHA256) and ES256 (Pure-K ECDSA P-256 + JWKS)!
+fn verify_oidc_jwt_any(token: const u8[:], secret: const u8[:], jwk_cfg: const u8[:], now_sec: i64,
+                       sub_out: u8[>..]&, role_out: u8[>..]&,
+                       policy_out: u8[>..]&) -> kboot_ddd::DomainError {
+    sub_out.clear(); role_out.clear(); policy_out.clear();
     let d1 = find(token, ".");
     if d1 <= 0 { return kboot_ddd::err_forbidden("malformed JWT"); }
     let d2_rel = find(token[d1 + 1..], ".");
     if d2_rel <= 0 { return kboot_ddd::err_forbidden("malformed JWT"); }
     let d2 = d1 + 1 + d2_rel;
+    let hdr_b64 = token[..d1];
     let signing_in = token[..d2];
     let payload_b64 = token[d1 + 1..d2];
     let sig_b64 = token[d2 + 1..];
 
+    var alg: u8[..15] = "HS256";
+    extract_jwt_alg(hdr_b64, alg);
+
     var got_sig: u8[>..] = [];
-    if !b64url_decode(sig_b64, got_sig) || got_sig.len != 32 {
+    if !b64url_decode(sig_b64, got_sig) {
         return kboot_ddd::err_forbidden("invalid JWT signature encoding");
     }
-    let exp_sig = kboot_auth::hmac_sha256(secret, signing_in);
-    if !kboot_auth::ct_eq(got_sig[..], exp_sig[..]) {
-        return kboot_ddd::err_forbidden("JWT HMAC-SHA256 signature verification failed");
+
+    if alg[..] == "ES256" {
+        var pub65: u8[>..] = [];
+        if !resolve_es256_pubkey(jwk_cfg, pub65) {
+            return kboot_ddd::err_forbidden("OIDC ES256 JWKS public key unavailable");
+        }
+        var der_sig: u8[>..] = [];
+        if !p1363_to_der_sig(got_sig[..], der_sig) {
+            return kboot_ddd::err_forbidden("invalid ES256 JWT signature length");
+        }
+        if !crypto_tls::ecdsa_verify_p256(pub65[..], signing_in, der_sig[..]) {
+            return kboot_ddd::err_forbidden("JWT ES256 ECDSA P-256 signature verification failed");
+        }
+    } else if alg[..] == "HS256" {
+        if secret.len < 8 {
+            return kboot_ddd::err_forbidden("OIDC HS256 JWT verification secret is not configured");
+        }
+        if got_sig.len != 32 {
+            return kboot_ddd::err_forbidden("invalid HS256 JWT signature length");
+        }
+        let exp_sig = kboot_auth::hmac_sha256(secret, signing_in);
+        if !kboot_auth::ct_eq(got_sig[..], exp_sig[..]) {
+            return kboot_ddd::err_forbidden("JWT HMAC-SHA256 signature verification failed");
+        }
+    } else {
+        return kboot_ddd::err_forbidden("unsupported JWT signing algorithm");
     }
 
     var payload_raw: u8[>..] = [];
@@ -914,15 +1101,22 @@ fn verify_oidc_jwt_hs256(token: const u8[:], secret: const u8[:], now_sec: i64,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("AssumeRoleWithWebIdentity")
-fn cmd_assume_role_web_identity(db: const kboot_orm::Db&, jwt_token: const u8[:],
-                                oidc_secret: const u8[:], duration_sec: i64, now_sec: i64,
-                                out: StsCredentials&) -> kboot_ddd::DomainError {
+fn verify_oidc_jwt_hs256(token: const u8[:], secret: const u8[:], now_sec: i64,
+                         sub_out: u8[>..]&, role_out: u8[>..]&,
+                         policy_out: u8[>..]&) -> kboot_ddd::DomainError {
+    return verify_oidc_jwt_any(token, secret, "", now_sec, sub_out, role_out, policy_out);
+}
+
+@kboot_ddd::CommandHandler("AssumeRoleWithWebIdentityEx")
+fn cmd_assume_role_web_identity_ex(db: const kboot_orm::Db&, jwt_token: const u8[:],
+                                   oidc_secret: const u8[:], oidc_jwk_cfg: const u8[:],
+                                   duration_sec: i64, now_sec: i64,
+                                   out: StsCredentials&) -> kboot_ddd::DomainError {
     out = StsCredentials { .. };
     var sub: u8[>..] = [];
     var role: u8[>..] = [];
     var pol: u8[>..] = [];
-    let verr = verify_oidc_jwt_hs256(jwt_token, oidc_secret, now_sec, sub, role, pol);
+    let verr = verify_oidc_jwt_any(jwt_token, oidc_secret, oidc_jwk_cfg, now_sec, sub, role, pol);
     if kboot_ddd::is_err(verr) { return verr; }
 
     var dur = duration_sec;
@@ -960,6 +1154,13 @@ fn cmd_assume_role_web_identity(db: const kboot_orm::Db&, jwt_token: const u8[:]
         expires_at_sec: exp,
     };
     return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("AssumeRoleWithWebIdentity")
+fn cmd_assume_role_web_identity(db: const kboot_orm::Db&, jwt_token: const u8[:],
+                                oidc_secret: const u8[:], duration_sec: i64, now_sec: i64,
+                                out: StsCredentials&) -> kboot_ddd::DomainError {
+    return cmd_assume_role_web_identity_ex(db, jwt_token, oidc_secret, "", duration_sec, now_sec, out);
 }
 
 // Verify STS temporary credentials against expiry & revocation invariants!

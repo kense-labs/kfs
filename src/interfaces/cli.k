@@ -15,8 +15,10 @@ import kboot_orm;
 import cordis_cli;
 import crypto_tls;
 import src.domain.erasure_ctx;
+import src.domain.raft_ctx;
 import src.infrastructure.crypto_hash;
 import src.infrastructure.sse_cipher;
+import src.infrastructure.peer_rpc;
 import src.infrastructure.shard_store;
 import src.infrastructure.schema;
 import src.infrastructure.net_tls;
@@ -24,9 +26,10 @@ import src.application.bucket_service;
 import src.application.object_service;
 import src.application.admin_service;
 import src.application.enterprise_service;
+import src.application.raft_service;
 import src.interfaces.s3_router;
 
-let VERSION: const u8[:] = "v2.0.0 (100% Pure-K Enterprise S3/WebDAV/Swift/Iceberg/Vectors · Distributed RS · Native TLS 1.3 · TLA+ Verified)";
+let VERSION: const u8[:] = "v2.5.0-GA (100% Pure-K Enterprise Storage · Raft HA · Streaming Multipart · Full mTLS 1.3 · ES256 OIDC · 12 TLA+ Specs)";
 
 // Command indices
 let CMD_ROOT: i64             = 0;
@@ -76,8 +79,15 @@ let F_KMS_TOKEN: i64      = 27;
 let F_KMS_KEY: i64        = 28;
 let F_OIDC_SECRET: i64    = 29;
 let F_COMPRESS: i64       = 30;
+let F_TLS_DIR: i64        = 31;
+let F_REQUIRE_MTLS: i64   = 32;
+let F_DOMAIN: i64         = 33;
+let F_MAX_QPS: i64        = 34;
+let F_OIDC_JWK_CFG: i64   = 35;
+let F_RAFT_ID: i64        = 36;
+let F_RAFT_PEERS: i64     = 37;
 
-let CLI_FLAGS: const cordis_cli::Flag[31] = [
+let CLI_FLAGS: const cordis_cli::Flag[38] = [
     cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./kfs-data", has_default: true, inherit: true, summary: "Metadata DB, TLS PKI, and default drive root directory" },
     cordis_cli::Flag { name: "drives", kind: cordis_cli::TEXT, value_name: "CSV", inherit: true, summary: "Comma-separated drive directories for RS erasure set (e.g. d1,d2,d3,d4)" },
     cordis_cli::Flag { name: "parity", kind: cordis_cli::INTEGER, value_name: "M", default_value: "-1", has_default: true, inherit: true, summary: "Reed-Solomon parity shards (-1 = automatic optimal parity)" },
@@ -109,6 +119,13 @@ let CLI_FLAGS: const cordis_cli::Flag[31] = [
     cordis_cli::Flag { command: CMD_SERVER, name: "kms-key", kind: cordis_cli::TEXT, value_name: "NAME", default_value: "kfs-master", has_default: true, summary: "Default External KMS Transit key name" },
     cordis_cli::Flag { command: CMD_SERVER, name: "oidc-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "", has_default: true, summary: "OIDC HS256 JWT signing secret for STS AssumeRoleWithWebIdentity" },
     cordis_cli::Flag { command: CMD_SERVER, name: "compress", summary: "Enable transparent Pure-K KFSZ1 lossless object compression by default" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "tls-dir", kind: cordis_cli::TEXT, value_name: "DIR", default_value: "", has_default: true, summary: "Shared Pure-K PKI directory (ca.crt/server.crt/server.key) for TLS 1.3 & mTLS" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "require-mtls", summary: "Require valid CA-signed client certificate (mTLS) on HTTPS listener" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "domain", kind: cordis_cli::TEXT, value_name: "HOST", default_value: "", has_default: true, summary: "Base S3 domain for Virtual-Host Style routing (<bucket>.<domain>)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "max-qps", kind: cordis_cli::INTEGER, value_name: "N", default_value: "0", has_default: true, summary: "Per-tenant token-bucket QPS rate limit (0 = unlimited)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "oidc-jwk-cfg", kind: cordis_cli::TEXT, value_name: "JWK", default_value: "", has_default: true, summary: "OIDC ES256 P-256 public key ('<x_b64u>.<y_b64u>' or JWKS URL)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "raft-id", kind: cordis_cli::TEXT, value_name: "ID", default_value: "", has_default: true, summary: "Raft node identifier (enables Raft distributed metadata consensus)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "raft-peers", kind: cordis_cli::TEXT, value_name: "CSV", default_value: "", has_default: true, summary: "Raft peers CSV (e.g. n1=http://ip1:9000,n2=http://ip2:9000,n3=http://ip3:9000)" },
 ];
 
 fn resolve_pool(app: cordis_cli::App&, inv: cordis_cli::Invocation&,
@@ -128,17 +145,69 @@ fn resolve_db_path(data_dir: const u8[:], out: u8[>..]&) {
     format(out, data_dir, "/meta.db");
 }
 
-// Process-global immutable server context (keeps async coroutine frames <128 bytes)
+// Process-global immutable server context & Raft state (keeps async coroutine frames <128 bytes)
 var g_server_ctx: s3_router::ServerCtx = s3_router::ServerCtx { .. };
 var g_server_stats: s3_router::ServerStats = s3_router::ServerStats { .. };
+var g_raft_state: raft_service::RaftNodeState = raft_service::RaftNodeState { .. };
+var g_require_mtls: bool = false;
+var g_stream_specs: s3_router::StreamGetSpec[32] = [s3_router::StreamGetSpec { .. }; 32];
+
+fn alloc_stream_slot(spec: const s3_router::StreamGetSpec&) -> i64 {
+    for i in 32 {
+        if !g_stream_specs[i].active {
+            g_stream_specs[i] = spec;
+            return i;
+        }
+    }
+    g_stream_specs[0] = spec;
+    return 0;
+}
+
+fn free_stream_slot(slot: i64) {
+    if slot >= 0 && slot < 32 {
+        g_stream_specs[slot].active = false;
+    }
+}
+
+// Read the `step_idx`-th intersecting part slice for a streaming composite multipart GET (O(1) RAM).
+// Returns: 1 = chunk populated, 0 = stream complete, -1 = read error.
+fn read_stream_chunk(db: const kboot_orm::Db&, slot: i64, step_idx: i64, out: u8[>..]&) -> i32 {
+    out.clear();
+    if slot < 0 || slot >= 32 || !g_stream_specs[slot].active { return 0; }
+    let sp = g_stream_specs[slot];
+    var parts: object_service::ObjectPartMeta[>..] = [];
+    if kboot_ddd::is_err(object_service::qry_object_parts(db, sp.bucket[..], sp.key[..], sp.version_id[..], parts)) {
+        return -1;
+    }
+    var sizes: i64[>..] = [];
+    for i in parts.len { sizes.push(parts[i].size_bytes); }
+    var plan: raft_ctx::PartSlicePlan[>..] = [];
+    let _ = raft_ctx::plan_multipart_range(sizes[..], sp.range_start, sp.range_end, plan);
+    if step_idx >= plan.len { return 0; }
+    let item = plan[step_idx];
+    var pbuf: u8[>..] = [];
+    var rmet = shard_store::ReadMetrics { .. };
+    let rerr = object_service::qry_read_one_part(g_server_ctx.pool, g_server_ctx.crypto, parts[item.part_idx], pbuf, rmet);
+    g_server_stats.bitrot_detected += rmet.bitrot_detected;
+    g_server_stats.shards_repaired += rmet.repaired_shards;
+    if kboot_ddd::is_err(rerr) { return -1; }
+    if item.local_start + item.local_len > pbuf.len { return -1; }
+    out.append(pbuf[item.local_start..item.local_start + item.local_len]);
+    return 1;
+}
 
 fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
-                      want_close: bool&) -> i32 {
+                      want_close: bool&, stream_slot: i64&) -> i32 {
+    stream_slot = -1;
     var req = kboot_http::Request { .. };
     let parsed = net_tls::try_parse_http_request(rbuf, req, want_close);
     if parsed <= 0 { return parsed; }
     var resp = kboot_http::Response { .. };
-    s3_router::dispatch(g_server_ctx, db, req, resp, g_server_stats);
+    var sspec = s3_router::StreamGetSpec { .. };
+    s3_router::dispatch_ex(g_server_ctx, db, g_raft_state, req, resp, g_server_stats, sspec);
+    if sspec.active {
+        stream_slot = alloc_stream_slot(sspec);
+    }
     let ka = !want_close && !is_cancelled();
     let is_head = req.method[..] == "HEAD";
     net_tls::format_http_response(is_head, resp, ka, wbuf);
@@ -146,7 +215,7 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
 }
 
 // ---------------------------------------------------------------------------
-// Async HTTP/1.1 & Pure-K TLS 1.3 Connection Workers
+// Async HTTP/1.1 & Pure-K TLS 1.3 / mTLS Connection Workers
 // ---------------------------------------------------------------------------
 
 async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
@@ -157,7 +226,8 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
 
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        var stream_slot: i64 = -1;
+        var parsed = process_http_frame(db, rbuf, wbuf, want_close, stream_slot);
         while parsed == 0 {
             if !sent_100 && net_tls::needs_100_continue(rbuf[..]) {
                 let _ = await net::write_async(fd, "HTTP/1.1 100 Continue\r\n\r\n", 5000);
@@ -165,7 +235,7 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
             }
             let n = await net::read_async(fd, rbuf, 65536, 30000);
             if n <= 0 { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+            parsed = process_http_frame(db, rbuf, wbuf, want_close, stream_slot);
         }
         sent_100 = false;
         if parsed == -2 {
@@ -176,9 +246,32 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
             let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
             return;
         }
-        if await net::write_async(fd, wbuf[..], 30000) <= 0 { break; }
+        if await net::write_async(fd, wbuf[..], 30000) <= 0 { free_stream_slot(stream_slot); break; }
+        if stream_slot >= 0 {
+            var step: i64 = 0;
+            var ok_stream = true;
+            while !is_cancelled() {
+                let rc = read_stream_chunk(db, stream_slot, step, wbuf);
+                if rc == 0 { break; }
+                if rc < 0 || await net::write_async(fd, wbuf[..], 30000) <= 0 { ok_stream = false; break; }
+                step += 1;
+            }
+            free_stream_slot(stream_slot);
+            if !ok_stream { break; }
+        }
         if want_close || is_cancelled() { break; }
     }
+}
+
+async fn tls_send_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const u8[:]) -> bool {
+    var off: i64 = 0;
+    while off < data.len {
+        let rem = data.len - off;
+        let take = if rem > 16000 { 16000 } else { rem };
+        if !(await crypto_tls::send_async(fd, ch, data[off..off + take], 30000)) { return false; }
+        off += take;
+    }
+    return true;
 }
 
 async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
@@ -190,24 +283,41 @@ async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
     if !(await crypto_tls::tls13_server_handshake_async(fd, srv_der, srv_key, ca_der, ch, cli_cn, cli_org, 10000)) {
         return;
     }
+    if g_require_mtls && cli_cn.len == 0 {
+        await crypto_tls::shutdown_async(fd, ch, 1000);
+        return;
+    }
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
     var sent_100 = false;
 
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        var stream_slot: i64 = -1;
+        var parsed = process_http_frame(db, rbuf, wbuf, want_close, stream_slot);
         while parsed == 0 {
             if !sent_100 && net_tls::needs_100_continue(rbuf[..]) {
                 let _ = await crypto_tls::send_async(fd, ch, "HTTP/1.1 100 Continue\r\n\r\n", 5000);
                 sent_100 = true;
             }
             if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+            parsed = process_http_frame(db, rbuf, wbuf, want_close, stream_slot);
         }
         sent_100 = false;
         if parsed < 0 { break; }
-        if !(await crypto_tls::send_async(fd, ch, wbuf[..], 30000)) { break; }
+        if !(await tls_send_chunked_async(fd, ch, wbuf[..])) { free_stream_slot(stream_slot); break; }
+        if stream_slot >= 0 {
+            var step: i64 = 0;
+            var ok_stream = true;
+            while !is_cancelled() {
+                let rc = read_stream_chunk(db, stream_slot, step, wbuf);
+                if rc == 0 { break; }
+                if rc < 0 || !(await tls_send_chunked_async(fd, ch, wbuf[..])) { ok_stream = false; break; }
+                step += 1;
+            }
+            free_stream_slot(stream_slot);
+            if !ok_stream { break; }
+        }
         if want_close || is_cancelled() { break; }
     }
     await crypto_tls::shutdown_async(fd, ch, 2000);
@@ -253,6 +363,24 @@ async fn lifecycle_bg_task(tick_ms: i32, db: kboot_orm::Db) {
         if is_cancelled() { break; }
         var sum = admin_service::LifecycleSummary { .. };
         let _ = admin_service::cmd_run_lifecycle_sweep(db, g_server_ctx.pool, kboot_ddd::now_ms(), 86400, corr, sum);
+    }
+}
+
+async fn raft_bg_task(db: kboot_orm::Db) {
+    while !is_cancelled() {
+        let _ = await delay_ms(250);
+        if is_cancelled() { break; }
+        if g_raft_state.enabled {
+            raft_service::raft_tick(db, g_raft_state, g_server_ctx.cluster_secret[..]);
+        }
+    }
+}
+
+async fn outbox_bg_task(db: kboot_orm::Db) {
+    while !is_cancelled() {
+        let _ = await delay_ms(500);
+        if is_cancelled() { break; }
+        let _ = enterprise_service::cmd_retry_event_outbox(db, kboot_ddd::now_ms());
     }
 }
 
@@ -324,6 +452,32 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let data_dir = cordis_cli::get(app, inv, F_DATA_DIR);
     let _ = net_tls::mkdir_p(data_dir);
 
+    let tls_dir_arg = cordis_cli::get(app, inv, F_TLS_DIR);
+    let host = cordis_cli::get(app, inv, F_HOST);
+    let port_i, _ = cordis_cli::get_int(app, inv, F_PORT);
+    let https_i, _ = cordis_cli::get_int(app, inv, F_HTTPS_PORT);
+    let enable_tls = cordis_cli::get_bool(app, inv, F_ENABLE_TLS) || https_i > 0;
+    let http_port = port_i as! i32;
+    let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 9443 } else { 0 };
+    g_require_mtls = cordis_cli::get_bool(app, inv, F_REQUIRE_MTLS);
+
+    var ca_der: u8[>..] = [];
+    var srv_der: u8[>..] = [];
+    var srv_key: u8[>..] = [];
+    if https_port > 0 || tls_dir_arg.len > 0 {
+        let tls_dir = if tls_dir_arg.len > 0 { str(tls_dir_arg) } else { str(data_dir, "/tls") };
+        let e_pki = net_tls::ensure_pki(tls_dir[..]);
+        if kboot_ddd::is_err(e_pki) {
+            write_stderr(str("fatal: TLS PKI setup failed: ", e_pki.message[..], "\n"));
+            return 1;
+        }
+        if !net_tls::load_pki_der(tls_dir[..], ca_der, srv_der, srv_key) {
+            write_stderr("fatal: failed loading pure-K PKI DER files\n");
+            return 1;
+        }
+        peer_rpc::set_tls_client_pki(ca_der[..], srv_der[..], srv_key[..]);
+    }
+
     var pool, perr = resolve_pool(app, inv, data_dir);
     if kboot_ddd::is_err(perr) {
         write_stderr(str("fatal: invalid drive pool: ", perr.message[..], "\n"));
@@ -352,13 +506,6 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     }
     enterprise_service::ensure_default_pool(db, pool);
 
-    let host = cordis_cli::get(app, inv, F_HOST);
-    let port_i, _ = cordis_cli::get_int(app, inv, F_PORT);
-    let https_i, _ = cordis_cli::get_int(app, inv, F_HTTPS_PORT);
-    let enable_tls = cordis_cli::get_bool(app, inv, F_ENABLE_TLS) || https_i > 0;
-    let http_port = port_i as! i32;
-    let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 9443 } else { 0 };
-
     var http_fd: i64 = 0;
     if http_port > 0 {
         http_fd = net::listen_tcp(host, http_port);
@@ -370,20 +517,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     defer if http_fd > 0 { net::close(http_fd); };
 
     var https_fd: i64 = 0;
-    var ca_der: u8[>..] = [];
-    var srv_der: u8[>..] = [];
-    var srv_key: u8[>..] = [];
     if https_port > 0 {
-        let tls_dir = str(data_dir, "/tls");
-        let e_pki = net_tls::ensure_pki(tls_dir[..]);
-        if kboot_ddd::is_err(e_pki) {
-            write_stderr(str("fatal: TLS PKI setup failed: ", e_pki.message[..], "\n"));
-            return 1;
-        }
-        if !net_tls::load_pki_der(tls_dir[..], ca_der, srv_der, srv_key) {
-            write_stderr("fatal: failed loading pure-K PKI DER files\n");
-            return 1;
-        }
         https_fd = net::listen_tcp(host, https_port);
         if https_fd <= 0 {
             write_stderr(str("fatal: failed binding S3 TLS 1.3 port ", https_port, "\n"));
@@ -403,9 +537,16 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let kms_tok = cordis_cli::get(app, inv, F_KMS_TOKEN);
     let kms_key = cordis_cli::get(app, inv, F_KMS_KEY);
     let oidc_sec = cordis_cli::get(app, inv, F_OIDC_SECRET);
+    let oidc_jwk = cordis_cli::get(app, inv, F_OIDC_JWK_CFG);
+    let domain_arg = cordis_cli::get(app, inv, F_DOMAIN);
+    let max_qps, _ = cordis_cli::get_int(app, inv, F_MAX_QPS);
+    let raft_id = cordis_cli::get(app, inv, F_RAFT_ID);
+    let raft_peers = cordis_cli::get(app, inv, F_RAFT_PEERS);
     let audit_log = cordis_cli::get(app, inv, F_AUDIT_LOG);
     let tick_i, _ = cordis_cli::get_int(app, inv, F_TICK_MS);
     let tick_ms = if tick_i >= 200 { tick_i as! i32 } else { 5000 };
+
+    raft_service::init_node_state(raft_id, raft_peers, g_raft_state);
 
     g_server_ctx = s3_router::ServerCtx {
         region: kboot_ddd::clip(reg, 31),
@@ -413,6 +554,10 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         root_secret_key: kboot_ddd::clip(sk, 127),
         cluster_secret: kboot_ddd::clip(csec, 127),
         oidc_secret: kboot_ddd::clip(oidc_sec, 127),
+        oidc_jwk_cfg: kboot_ddd::clip(oidc_jwk, 255),
+        domain: kboot_ddd::clip(domain_arg, 127),
+        max_qps: max_qps,
+        enable_streaming: true,
         audit_log_path: kboot_ddd::clip(audit_log, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
         pool: pool,
@@ -432,28 +577,34 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
 
     write_stderr(str("kfs server (", VERSION, ") ready: drives=", pool.drive_count,
         " RS(", pool.erasure.data_shards, "+", pool.erasure.parity_shards, ")",
+        " raft=", if g_raft_state.enabled { g_raft_state.node_id[..] } else { "off" },
+        " mtls=", if g_require_mtls { "required" } else { "optional" },
         " http=http://", host, ":", http_port,
         " https=https://", host, ":", https_port, "\n"));
 
-    let http_ch = channel::open<i64>(64);
+    let http_ch = channel::open<i64>(128);
     defer channel::release(http_ch);
-    let tls_ch = channel::open<i64>(64);
+    let tls_ch = channel::open<i64>(128);
     defer channel::release(tls_ch);
 
     task_scope(
         accept_loop(http_fd, http_ch),
-        http_worker(http_ch, db),
-        http_worker(http_ch, db),
-        http_worker(http_ch, db),
-        http_worker(http_ch, db),
-        http_worker(http_ch, db),
-        http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
         accept_loop(https_fd, tls_ch),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         lifecycle_bg_task(tick_ms, db),
+        raft_bg_task(db),
+        outbox_bg_task(db),
     ) { scope =>
         scope.join();
     }

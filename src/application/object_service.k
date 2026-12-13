@@ -13,6 +13,7 @@ import kboot_orm;
 import src.domain.bucket_ctx;
 import src.domain.object_ctx;
 import src.domain.enterprise_ctx;
+import src.domain.raft_ctx;
 import src.infrastructure.crypto_hash;
 import src.infrastructure.sse_cipher;
 import src.infrastructure.shard_store;
@@ -239,17 +240,68 @@ fn fetch_tiered_bytes(db: const kboot_orm::Db&, tier_name: const u8[:], tier_key
     return kboot_ddd::ok_err();
 }
 
-// Check if any remaining row still references `content_id` before physically deleting shards.
+struct ObjectPartMeta {
+    part_number: i64 = 0,
+    content_id: u8[..63] = "",
+    size_bytes: i64 = 0,
+    stored_len: i64 = 0,
+    erasure_k: i64 = 1,
+    erasure_m: i64 = 0,
+    shard_size: i64 = 0,
+    sse_mode: u8[..15] = "NONE",
+    sse_key_id: u8[..31] = "",
+}
+
+fn qry_object_parts(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                    version_id: const u8[:], out: ObjectPartMeta[>..]&) -> kboot_ddd::DomainError {
+    out.clear();
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT part_number, content_id, size_bytes, stored_len, erasure_k, erasure_m, shard_size, sse_mode, sse_key_id FROM kfs_object_parts WHERE bucket = ? AND obj_key = ? AND version_id = ? ORDER BY part_number ASC");
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 3, version_id);
+    while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        var cid: u8[>..] = []; bucket_service::col_str(stmt, 1, cid);
+        var sm: u8[>..] = []; bucket_service::col_str(stmt, 7, sm);
+        var sk: u8[>..] = []; bucket_service::col_str(stmt, 8, sk);
+        out.push(ObjectPartMeta {
+            part_number: kboot_orm::sqlite_col_int(stmt, 0),
+            content_id: kboot_ddd::clip(cid[..], 63),
+            size_bytes: kboot_orm::sqlite_col_int(stmt, 2),
+            stored_len: kboot_orm::sqlite_col_int(stmt, 3),
+            erasure_k: kboot_orm::sqlite_col_int(stmt, 4),
+            erasure_m: kboot_orm::sqlite_col_int(stmt, 5),
+            shard_size: kboot_orm::sqlite_col_int(stmt, 6),
+            sse_mode: kboot_ddd::clip(sm[..], 15),
+            sse_key_id: kboot_ddd::clip(sk[..], 31),
+        });
+    }
+    kboot_orm::sqlite_finalize(stmt);
+    return kboot_ddd::ok_err();
+}
+
+// Check if any remaining row in kfs_objects OR kfs_object_parts still references `content_id`.
+// Anchored in StreamingMultipartAndRangeRead.tla (`PartGCRespectsActiveRefs`).
 fn content_id_refcount(db: const kboot_orm::Db&, content_id: const u8[:]) -> i64 {
     if content_id.len == 0 { return 0; }
+    var cnt: i64 = 0;
     let stmt, err = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kfs_objects WHERE content_id = ?");
     if kboot_ddd::is_err(err) { return 1; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, content_id);
-    var cnt: i64 = 0;
     if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
-        cnt = kboot_orm::sqlite_col_int(stmt, 0);
+        cnt += kboot_orm::sqlite_col_int(stmt, 0);
     }
     kboot_orm::sqlite_finalize(stmt);
+
+    let s2, e2 = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kfs_object_parts WHERE content_id = ?");
+    if !kboot_ddd::is_err(e2) {
+        let _ = kboot_orm::sqlite_bind_text(s2, 1, content_id);
+        if kboot_orm::sqlite_step(s2) == kboot_orm::SQLITE_ROW {
+            cnt += kboot_orm::sqlite_col_int(s2, 0);
+        }
+        kboot_orm::sqlite_finalize(s2);
+    }
     return cnt;
 }
 
@@ -640,6 +692,29 @@ fn qry_head_object(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[
     return true, kboot_ddd::ok_err();
 }
 
+fn qry_read_one_part(pool: const shard_store::DrivePool&, crypto: const CryptoConfig&,
+                     part: const ObjectPartMeta&, plain_out: u8[>..]&,
+                     rmetrics: shard_store::ReadMetrics&) -> kboot_ddd::DomainError {
+    plain_out.clear();
+    var raw: u8[>..] = [];
+    let rerr = shard_store::get_content(
+        pool, part.content_id[..], part.stored_len,
+        part.erasure_k, part.erasure_m, part.shard_size,
+        true, raw, rmetrics
+    );
+    if kboot_ddd::is_err(rerr) { return rerr; }
+    if part.sse_mode[..] == "AES256" {
+        let derr = sse_cipher::decrypt_sse_s3(crypto.master_key[..], part.sse_key_id[..], raw[..], plain_out);
+        if !kboot_ddd::is_err(derr) { return derr; }
+        if crypto.prev_master_key.len >= 16 {
+            return sse_cipher::decrypt_sse_s3(crypto.prev_master_key[..], part.sse_key_id[..], raw[..], plain_out);
+        }
+        return derr;
+    }
+    plain_out.append(raw[..]);
+    return kboot_ddd::ok_err();
+}
+
 @kboot_ddd::QueryHandler("GetObject")
 fn qry_get_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
                   crypto: const CryptoConfig&, bucket: const u8[:], key: const u8[:],
@@ -656,6 +731,21 @@ fn qry_get_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     if kboot_ddd::is_err(err) { return err; }
     if !found { return kboot_ddd::err_not_found("NoSuchKey", key); }
     if meta_out.is_delete_marker { return kboot_ddd::err_not_found("DeleteMarker", key); }
+
+    // Composite zero-concatenation multipart object fast path
+    if starts_with(meta_out.content_id[..], "mp:") {
+        var parts: ObjectPartMeta[>..] = [];
+        let perr = qry_object_parts(db, bucket, key, meta_out.version_id[..], parts);
+        if kboot_ddd::is_err(perr) { return perr; }
+        payload_out.clear();
+        var pbuf: u8[>..] = [];
+        for i in parts.len {
+            let rerr = qry_read_one_part(pool, crypto, parts[i], pbuf, rmetrics);
+            if kboot_ddd::is_err(rerr) { return rerr; }
+            payload_out.append(pbuf[..]);
+        }
+        return kboot_ddd::ok_err();
+    }
 
     // Validate SSE-C key upfront before disk I/O
     if meta_out.sse_mode[..] == "SSE-C" {
@@ -784,6 +874,18 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
         return werr;
     }
 
+    // Capture composite multipart part references before deleting metadata rows
+    var mp_parts: ObjectPartMeta[>..] = [];
+    if !target.is_delete_marker && starts_with(target.content_id[..], "mp:") {
+        let _ = qry_object_parts(db, bucket, key, target.version_id[..], mp_parts);
+        let sdp, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_parts WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+        let _ = kboot_orm::sqlite_bind_text(sdp, 1, bucket);
+        let _ = kboot_orm::sqlite_bind_text(sdp, 2, key);
+        let _ = kboot_orm::sqlite_bind_text(sdp, 3, target.version_id[..]);
+        let _ = kboot_orm::sqlite_step(sdp);
+        kboot_orm::sqlite_finalize(sdp);
+    }
+
     let sd, ed = kboot_orm::db_prepare(db, "DELETE FROM kfs_objects WHERE id = ?");
     if kboot_ddd::is_err(ed) { let _ = kboot_orm::db_rollback(db); return ed; }
     let _ = kboot_orm::sqlite_bind_text(sd, 1, target.meta.id[..]);
@@ -829,9 +931,18 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
     let ec = bucket_service::commit_uow(db, uow, events);
     if kboot_ddd::is_err(ec) { return ec; }
 
-    // Post-commit GC of shard files if unreferenced
-    if !target.is_delete_marker && target.content_id.len > 0 && content_id_refcount(db, target.content_id[..]) == 0 {
-        shard_store::delete_content(pool, target.content_id[..], target.erasure_k + target.erasure_m);
+    // Post-commit GC of shard files if unreferenced (both single-content and composite multipart parts!)
+    if !target.is_delete_marker {
+        if starts_with(target.content_id[..], "mp:") {
+            for pi in mp_parts.len {
+                let p = mp_parts[pi];
+                if p.content_id.len > 0 && content_id_refcount(db, p.content_id[..]) == 0 {
+                    shard_store::delete_content(pool, p.content_id[..], p.erasure_k + p.erasure_m);
+                }
+            }
+        } else if target.content_id.len > 0 && content_id_refcount(db, target.content_id[..]) == 0 {
+            shard_store::delete_content(pool, target.content_id[..], target.erasure_k + target.erasure_m);
+        }
     }
     res_out = DeleteObjectResult {
         deleted: true,

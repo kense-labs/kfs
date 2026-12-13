@@ -290,6 +290,44 @@ CREATE TABLE IF NOT EXISTS kfs_vectors (
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY(bucket, index_name, vec_key)
 );
+
+CREATE TABLE IF NOT EXISTS kfs_object_parts (
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    part_number INTEGER NOT NULL,
+    content_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    stored_len INTEGER NOT NULL,
+    erasure_k INTEGER NOT NULL DEFAULT 1,
+    erasure_m INTEGER NOT NULL DEFAULT 0,
+    shard_size INTEGER NOT NULL DEFAULT 0,
+    sse_mode TEXT NOT NULL DEFAULT 'NONE',
+    sse_key_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(bucket, obj_key, version_id, part_number)
+);
+CREATE INDEX IF NOT EXISTS idx_kfs_objparts_cid ON kfs_object_parts(content_id);
+
+CREATE TABLE IF NOT EXISTS kfs_outbox_retry (
+    event_id TEXT PRIMARY KEY,
+    next_retry_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS kfs_raft_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    current_term INTEGER NOT NULL DEFAULT 0,
+    voted_for TEXT NOT NULL DEFAULT '',
+    commit_index INTEGER NOT NULL DEFAULT 0,
+    last_applied INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO kfs_raft_meta (id, current_term, voted_for, commit_index, last_applied) VALUES (1, 0, '', 0, 0);
+
+CREATE TABLE IF NOT EXISTS kfs_raft_log (
+    log_index INTEGER PRIMARY KEY,
+    term INTEGER NOT NULL,
+    op_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
 """;
     return kboot_orm::db_exec(db, ddl);
 }

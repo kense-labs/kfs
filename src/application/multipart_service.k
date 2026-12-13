@@ -11,7 +11,9 @@ import src.domain.bucket_ctx;
 import src.domain.object_ctx;
 import src.domain.multipart_ctx;
 import src.infrastructure.crypto_hash;
+import src.infrastructure.sse_cipher;
 import src.infrastructure.shard_store;
+import src.infrastructure.schema;
 import src.application.bucket_service;
 import src.application.object_service;
 
@@ -340,26 +342,19 @@ fn cmd_complete_upload(db: const kboot_orm::Db&, pool: const shard_store::DriveP
     let verr = multipart_ctx::validate_complete_parts(requested_parts, uploaded_meta[..]);
     if kboot_ddd::is_err(verr) { return verr; }
 
-    // Assemble payload in requested part order & build binary MD5 concatenation for S3 composite ETag
-    var assembled: u8[>..] = [];
+    // Compute total size & S3 composite ETag directly from recorded part MD5s (O(1) RAM, ZERO part disk reads!)
+    var total_size: i64 = 0;
     var md5_concat: u8[>..] = [];
-    var rm = shard_store::ReadMetrics { .. };
-    var pbuf: u8[>..] = [];
-
+    var sel_indices: i64[>..] = [];
     for i in requested_parts.len {
         let pnum = requested_parts[i].part_number;
         for j in full_parts.len {
             if full_parts[j].part.part_number == pnum {
-                pbuf.clear();
-                let rerr = shard_store::get_content(
-                    pool, full_parts[j].part.content_id[..], full_parts[j].stored_len,
-                    full_parts[j].erasure_k, full_parts[j].erasure_m, full_parts[j].shard_size,
-                    true, pbuf, rm
-                );
-                if kboot_ddd::is_err(rerr) { return rerr; }
-                assembled.append(pbuf[..]);
-                let p_md5 = crypto_hash::md5(pbuf[..]);
-                md5_concat.append(p_md5[..]);
+                total_size += full_parts[j].part.size_bytes;
+                var raw_md5: u8[>..] = [];
+                let _ = kboot_auth::hex_decode(full_parts[j].part.etag[..], raw_md5);
+                md5_concat.append(raw_md5[..]);
+                sel_indices.push(j);
                 break;
             }
         }
@@ -368,6 +363,175 @@ fn cmd_complete_upload(db: const kboot_orm::Db&, pool: const shard_store::DriveP
     var comp_etag: u8[>..] = [];
     crypto_hash::md5_hex(md5_concat[..], comp_etag);
     format(comp_etag, "-", requested_parts.len);
+
+    // Zero-Concatenation Streaming Composite Fast Path for large multipart objects (> 1 MiB, non-SSE-C/KMS):
+    // Keeps each uploaded part as its own immutable RS(k+m) stripe in `kfs_object_parts`!
+    // CompleteMultipartUpload uses O(1) RAM even for 100 MiB / multi-GiB objects!
+    if total_size > 1048576 && up.sse_mode[..] != "SSE-C" && up.sse_mode[..] != "aws:kms" {
+        let old_ver = up.meta.version;
+        var events = kboot_ddd::EventCollector { .. };
+        let merr = multipart_ctx::multipart_mark_completed(up, comp_etag[..], events, corr);
+        if kboot_ddd::is_err(merr) { return merr; }
+
+        var uow = kboot_ddd::UnitOfWork { .. };
+        let _ = kboot_ddd::uow_begin(uow);
+        let eb = kboot_orm::db_begin(db);
+        if kboot_ddd::is_err(eb) { return eb; }
+
+        var b = bucket_ctx::BucketAggregate { .. };
+        let bf, be = bucket_service::qry_get_bucket(db, bucket, b);
+        if kboot_ddd::is_err(be) || !bf {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_not_found("NoSuchBucket", bucket);
+        }
+        let qspec = bucket_ctx::spec_quota_allows(b, total_size);
+        if !qspec.satisfied {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_invariant("BucketQuotaExceeded", qspec.reason[..]);
+        }
+
+        let su, eu = kboot_orm::db_prepare(db,
+            "UPDATE kfs_multipart_uploads SET status = 'Completed', version = ?, updated_at_ms = ? WHERE upload_id = ? AND status = 'Active' AND version = ?");
+        if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); return eu; }
+        let _ = kboot_orm::sqlite_bind_int(su, 1, up.meta.version);
+        let _ = kboot_orm::sqlite_bind_int(su, 2, up.meta.updated_at_ms);
+        let _ = kboot_orm::sqlite_bind_text(su, 3, upload_id);
+        let _ = kboot_orm::sqlite_bind_int(su, 4, old_ver);
+        let _ = kboot_orm::sqlite_step(su);
+        kboot_orm::sqlite_finalize(su);
+        if kboot_orm::sqlite_changes(db.handle) == 0 {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_not_found("NoSuchUpload", "multipart upload already completed or aborted concurrently");
+        }
+
+        // Demote existing latest version
+        let use_v = b.versioning[..] == "Enabled";
+        var vid: u8[>..] = [];
+        if use_v { kboot_ddd::uuid_v4(vid); } else { vid.append("null"); }
+        if !use_v {
+            let srm, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_objects WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+            let _ = kboot_orm::sqlite_bind_text(srm, 1, bucket);
+            let _ = kboot_orm::sqlite_bind_text(srm, 2, key);
+            let _ = kboot_orm::sqlite_step(srm);
+            kboot_orm::sqlite_finalize(srm);
+            let srmp, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_parts WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+            let _ = kboot_orm::sqlite_bind_text(srmp, 1, bucket);
+            let _ = kboot_orm::sqlite_bind_text(srmp, 2, key);
+            let _ = kboot_orm::sqlite_step(srmp);
+            kboot_orm::sqlite_finalize(srmp);
+        } else {
+            let sdm, _ = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1 WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
+            let _ = kboot_orm::sqlite_bind_text(sdm, 1, bucket);
+            let _ = kboot_orm::sqlite_bind_text(sdm, 2, key);
+            let _ = kboot_orm::sqlite_step(sdm);
+            kboot_orm::sqlite_finalize(sdm);
+        }
+
+        let seq, seq_e = schema::next_seq(db);
+        if kboot_ddd::is_err(seq_e) { let _ = kboot_orm::db_rollback(db); return seq_e; }
+        let meta = kboot_ddd::aggregate_create("obj");
+        var mp_cid: u8[>..] = [];
+        format(mp_cid, "mp:", upload_id);
+
+        let so, eo = kboot_orm::db_prepare(db,
+            "INSERT INTO kfs_objects (id, bucket, obj_key, version_id, is_latest, is_delete_marker, content_id, size_bytes, stored_len, etag, sha256_hex, crc32c_hex, content_type, user_meta_json, sse_mode, sse_key_id, ssec_key_md5, erasure_k, erasure_m, shard_size, retention_mode, retain_until_sec, legal_hold, seq, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, '', '', ?, ?, 'NONE', '', '', ?, ?, 0, '', 0, 0, ?, 1, ?, ?)");
+        if kboot_ddd::is_err(eo) { let _ = kboot_orm::db_rollback(db); return eo; }
+        let _ = kboot_orm::sqlite_bind_text(so, 1, meta.id[..]);
+        let _ = kboot_orm::sqlite_bind_text(so, 2, bucket);
+        let _ = kboot_orm::sqlite_bind_text(so, 3, key);
+        let _ = kboot_orm::sqlite_bind_text(so, 4, vid[..]);
+        let _ = kboot_orm::sqlite_bind_text(so, 5, mp_cid[..]);
+        let _ = kboot_orm::sqlite_bind_int(so, 6, total_size);
+        let _ = kboot_orm::sqlite_bind_int(so, 7, total_size);
+        let _ = kboot_orm::sqlite_bind_text(so, 8, comp_etag[..]);
+        let _ = kboot_orm::sqlite_bind_text(so, 9, up.content_type[..]);
+        let _ = kboot_orm::sqlite_bind_text(so, 10, up.user_meta_json[..]);
+        let _ = kboot_orm::sqlite_bind_int(so, 11, pool.erasure.data_shards);
+        let _ = kboot_orm::sqlite_bind_int(so, 12, pool.erasure.parity_shards);
+        let _ = kboot_orm::sqlite_bind_int(so, 13, seq);
+        let _ = kboot_orm::sqlite_bind_int(so, 14, meta.created_at_ms);
+        let _ = kboot_orm::sqlite_bind_int(so, 15, meta.updated_at_ms);
+        let _ = kboot_orm::sqlite_step(so);
+        kboot_orm::sqlite_finalize(so);
+
+        for si in sel_indices.len {
+            let fp = full_parts[sel_indices[si]];
+            let sp, _ = kboot_orm::db_prepare(db,
+                "INSERT INTO kfs_object_parts (bucket, obj_key, version_id, part_number, content_id, size_bytes, stored_len, erasure_k, erasure_m, shard_size, sse_mode, sse_key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NONE', '')");
+            let _ = kboot_orm::sqlite_bind_text(sp, 1, bucket);
+            let _ = kboot_orm::sqlite_bind_text(sp, 2, key);
+            let _ = kboot_orm::sqlite_bind_text(sp, 3, vid[..]);
+            let _ = kboot_orm::sqlite_bind_int(sp, 4, si + 1);
+            let _ = kboot_orm::sqlite_bind_text(sp, 5, fp.part.content_id[..]);
+            let _ = kboot_orm::sqlite_bind_int(sp, 6, fp.part.size_bytes);
+            let _ = kboot_orm::sqlite_bind_int(sp, 7, fp.stored_len);
+            let _ = kboot_orm::sqlite_bind_int(sp, 8, fp.erasure_k);
+            let _ = kboot_orm::sqlite_bind_int(sp, 9, fp.erasure_m);
+            let _ = kboot_orm::sqlite_bind_int(sp, 10, fp.shard_size);
+            let _ = kboot_orm::sqlite_step(sp);
+            kboot_orm::sqlite_finalize(sp);
+        }
+
+        let sbq, _ = kboot_orm::db_prepare(db,
+            "UPDATE kfs_buckets SET used_bytes = MAX(0, used_bytes + ?), object_count = object_count + 1, version = version + 1, updated_at_ms = ? WHERE name = ?");
+        let _ = kboot_orm::sqlite_bind_int(sbq, 1, total_size);
+        let _ = kboot_orm::sqlite_bind_int(sbq, 2, meta.updated_at_ms);
+        let _ = kboot_orm::sqlite_bind_text(sbq, 3, bucket);
+        let _ = kboot_orm::sqlite_step(sbq);
+        kboot_orm::sqlite_finalize(sbq);
+
+        let sdel, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_multipart_parts WHERE upload_id = ?");
+        let _ = kboot_orm::sqlite_bind_text(sdel, 1, upload_id);
+        let _ = kboot_orm::sqlite_step(sdel);
+        kboot_orm::sqlite_finalize(sdel);
+
+        let _ = kboot_ddd::uow_mark_dirty(uow);
+        let ec = bucket_service::commit_uow(db, uow, events);
+        if kboot_ddd::is_err(ec) { return ec; }
+
+        // GC any uploaded staging parts that were NOT selected into the completed object
+        for i in full_parts.len {
+            let cid = full_parts[i].part.content_id[..];
+            if object_service::content_id_refcount(db, cid) == 0 {
+                shard_store::delete_content(pool, cid, full_parts[i].erasure_k + full_parts[i].erasure_m);
+            }
+        }
+
+        out = object_ctx::ObjectAggregate {
+            meta: meta,
+            bucket: kboot_ddd::clip(bucket, 63),
+            key: kboot_ddd::clip(key, 511),
+            version_id: kboot_ddd::clip(vid[..], 63),
+            is_latest: true,
+            is_delete_marker: false,
+            content_id: kboot_ddd::clip(mp_cid[..], 63),
+            size_bytes: total_size,
+            etag: kboot_ddd::clip(comp_etag[..], 63),
+            content_type: up.content_type,
+            user_meta_json: up.user_meta_json,
+            erasure_k: pool.erasure.data_shards,
+            erasure_m: pool.erasure.parity_shards,
+            seq: seq,
+            ..
+        };
+        return kboot_ddd::ok_err();
+    }
+
+    // Small object / SSE-C / SSE-KMS assembly path (<= 1 MiB)
+    var assembled: u8[>..] = [];
+    var rm = shard_store::ReadMetrics { .. };
+    var pbuf: u8[>..] = [];
+    for si in sel_indices.len {
+        let fp = full_parts[sel_indices[si]];
+        pbuf.clear();
+        let rerr = shard_store::get_content(
+            pool, fp.part.content_id[..], fp.stored_len,
+            fp.erasure_k, fp.erasure_m, fp.shard_size,
+            true, pbuf, rm
+        );
+        if kboot_ddd::is_err(rerr) { return rerr; }
+        assembled.append(pbuf[..]);
+    }
 
     // CAS transition: Active -> Completed (anchored in MultipartUploadLifecycle.tla: `CompleteAndAbortMutuallyExclusive`)
     let old_ver = up.meta.version;

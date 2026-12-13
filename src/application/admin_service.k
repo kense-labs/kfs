@@ -163,7 +163,7 @@ fn cmd_heal_all(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
 
     var targets: ObjectHealTarget[>..<] = [];
     let stmt, err = kboot_orm::db_prepare(db,
-        "SELECT DISTINCT content_id, stored_len, erasure_k, erasure_m, shard_size FROM kfs_objects WHERE is_delete_marker = 0 AND content_id != ''");
+        "SELECT DISTINCT content_id, stored_len, erasure_k, erasure_m, shard_size FROM kfs_objects WHERE is_delete_marker = 0 AND content_id != '' AND content_id NOT LIKE 'mp:%' UNION SELECT DISTINCT content_id, stored_len, erasure_k, erasure_m, shard_size FROM kfs_object_parts WHERE content_id != ''");
     if kboot_ddd::is_err(err) { return err; }
     while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
         var cid: u8[>..] = []; bucket_service::col_str(stmt, 0, cid);

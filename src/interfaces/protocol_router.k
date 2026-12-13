@@ -24,6 +24,7 @@ import src.domain.bucket_ctx;
 import src.domain.object_ctx;
 import src.domain.iam_ctx;
 import src.domain.enterprise_ctx;
+import src.domain.raft_ctx;
 import src.infrastructure.crypto_hash;
 import src.infrastructure.shard_store;
 import src.infrastructure.peer_rpc;
@@ -31,6 +32,7 @@ import src.application.bucket_service;
 import src.application.object_service;
 import src.application.admin_service;
 import src.application.enterprise_service;
+import src.application.raft_service;
 import src.interfaces.s3_xml;
 
 struct EnterpriseCtx {
@@ -39,6 +41,7 @@ struct EnterpriseCtx {
     root_secret_key: u8[..127] = "kfsadmin123",
     cluster_secret: u8[..127] = "",
     oidc_secret: u8[..127] = "",
+    oidc_jwk_cfg: u8[..255] = "",
     pool: shard_store::DrivePool = shard_store::DrivePool { .. },
     crypto: object_service::CryptoConfig = object_service::CryptoConfig { .. },
 }
@@ -247,6 +250,52 @@ fn handle_cluster_rpc(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Raft Consensus RPC (`/kfs/raft/v1/vote`, `/append`, `/status`)
+// ---------------------------------------------------------------------------
+
+fn handle_raft_rpc(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
+                   raft_state: raft_service::RaftNodeState&,
+                   req: const kboot_http::Request&, resp: kboot_http::Response&) -> bool {
+    let path = req.path[..];
+    if !starts_with(path, "/kfs/raft/v1/") { return false; }
+
+    if req.method[..] == "GET" && path == "/kfs/raft/v1/status" {
+        let ah = trim(kboot_http::req_header(req, "Authorization"));
+        let got_auth = trim(kboot_http::req_header(req, "X-Kfs-Cluster-Auth"));
+        let ok_bearer = starts_with(ah, "Bearer ") && kboot_auth::ct_eq(trim(ah[7..]), ectx.root_secret_key[..]);
+        let ok_hmac = peer_rpc::verify_cluster_auth(ectx.cluster_secret[..], "GET", path, "", got_auth);
+        if !ok_bearer && !ok_hmac {
+            kboot_http::resp_json(resp, 403, "{\"error\":\"raft_auth_failed\"}");
+            return true;
+        }
+        var out: u8[>..] = [];
+        raft_service::qry_raft_status_json(db, raft_state, out);
+        kboot_http::resp_json(resp, 200, out[..]);
+        return true;
+    }
+
+    let got_auth = trim(kboot_http::req_header(req, "X-Kfs-Cluster-Auth"));
+    if !peer_rpc::verify_cluster_auth(ectx.cluster_secret[..], req.method[..], path, req.body[..], got_auth) {
+        kboot_http::resp_json(resp, 403, "{\"error\":\"raft_auth_failed\"}");
+        return true;
+    }
+    if req.method[..] == "POST" && path == "/kfs/raft/v1/vote" {
+        var out: u8[>..] = [];
+        raft_service::handle_request_vote(db, raft_state, req.body[..], out);
+        kboot_http::resp_json(resp, 200, out[..]);
+        return true;
+    }
+    if req.method[..] == "POST" && path == "/kfs/raft/v1/append" {
+        var out: u8[>..] = [];
+        raft_service::handle_append_entries(db, raft_state, req.body[..], out);
+        kboot_http::resp_json(resp, 200, out[..]);
+        return true;
+    }
+    kboot_http::resp_json(resp, 404, "{\"error\":\"unknown_raft_rpc\"}");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 2. AWS STS `AssumeRoleWithWebIdentity` (`POST /`)
 // ---------------------------------------------------------------------------
 
@@ -272,8 +321,8 @@ fn handle_sts(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
     let eff_dur = if ok_d && dur > 0 { dur } else { 3600 };
 
     var creds = enterprise_service::StsCredentials { .. };
-    let err = enterprise_service::cmd_assume_role_web_identity(
-        db, token[..], ectx.oidc_secret[..], eff_dur, kboot_ddd::now_sec(), creds
+    let err = enterprise_service::cmd_assume_role_web_identity_ex(
+        db, token[..], ectx.oidc_secret[..], ectx.oidc_jwk_cfg[..], eff_dur, kboot_ddd::now_sec(), creds
     );
     if kboot_ddd::is_err(err) {
         var xml: u8[>..] = [];
@@ -391,13 +440,42 @@ fn handle_bucket_enterprise_sub(db: const kboot_orm::Db&, req: const kboot_http:
                                 req_id: const u8[:]) -> bool {
     var dummy: u8[>..] = [];
     if kboot_http::req_query(req, "notification", dummy) {
+        let ua = kboot_http::req_header(req, "User-Agent");
+        let want_xml = find(ua, "Boto") >= 0 || find(ua, "aws-cli") >= 0 || find(kboot_http::req_header(req, "Accept"), "xml") >= 0;
         if req.method[..] == "GET" {
+            if want_xml {
+                resp.status = 200; resp.content_type = "application/xml"; resp.handled = true;
+                resp.body.clear();
+                resp.body.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>");
+                return true;
+            }
             var j: u8[>..] = [];
             let _ = enterprise_service::qry_get_notifications_json(db, bucket, j);
             kboot_http::resp_json(resp, 200, j[..]);
             return true;
         }
         if req.method[..] == "PUT" {
+            let btrim = trim(req.body[..]);
+            if starts_with(btrim, "<") {
+                var rid: u8[>..] = []; let _ = s3_xml::xml_tag_value(btrim, "Id", rid);
+                var ev: u8[>..] = []; let _ = s3_xml::xml_tag_value(btrim, "Event", ev);
+                var url: u8[>..] = [];
+                if !s3_xml::xml_tag_value(btrim, "Queue", url) {
+                    let _ = s3_xml::xml_tag_value(btrim, "Topic", url);
+                }
+                if url.len > 0 {
+                    let rule = enterprise_ctx::NotificationRule {
+                        id: kboot_ddd::clip(if rid.len > 0 { rid[..] } else { "xml-rule" }, 127),
+                        event_pattern: kboot_ddd::clip(if ev.len > 0 { ev[..] } else { "s3:ObjectCreated:*" }, 63),
+                        prefix: "",
+                        suffix: "",
+                        webhook_url: kboot_ddd::clip(url[..], 511),
+                    };
+                    let _ = enterprise_service::cmd_put_notification_rule(db, bucket, rule);
+                }
+                kboot_http::resp_empty(resp, 200);
+                return true;
+            }
             var nodes: json::Node[>..] = []; var jbuf: u8[>..] = [];
             let doc, jerr = json::parse(req.body[..], nodes, jbuf);
             if jerr.len > 0 || !doc { kboot_http::resp_json(resp, 400, "{\"error\":\"invalid_json\"}"); return true; }

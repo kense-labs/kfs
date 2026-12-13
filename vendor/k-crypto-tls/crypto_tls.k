@@ -1462,8 +1462,12 @@ fn parse_server_hello_flex(sh: const u8[:], peer_x25519: u8[:]) -> bool {
     return has_v && has_ks;
 }
 
-// Pure-K RFC 8446 TLS 1.3 Client Handshake (verified against ca_cert_der; supports servers sending CertificateRequest for optional mTLS).
-fn tls13_client_handshake(fd: i64, host: const u8[:], ca_cert_der: const u8[:], ch: Channel&) -> bool {
+// Pure-K RFC 8446 TLS 1.3 Client Handshake with optional Mutual TLS (mTLS) client certificate authentication.
+// Verifies server certificate chain against `ca_cert_der` (if non-empty) and responds to server CertificateRequest
+// with ECDSA P-256 client Certificate + CertificateVerify when `cli_cert_der` and `cli_key_sec1` (121B) are supplied.
+fn tls13_client_handshake_mtls(fd: i64, host: const u8[:], ca_cert_der: const u8[:],
+                               cli_cert_der: const u8[:], cli_key_sec1: const u8[:],
+                               ch: Channel&) -> bool {
     reset(ch);
     var ent: u8[64] = [0; 64];
     if fd <= 0 || !random_bytes(ent[..]) { return false; }
@@ -1577,12 +1581,43 @@ fn tls13_client_handshake(fd: i64, host: const u8[:], ca_cert_der: const u8[:], 
                 let c_ap = derive(master[..], "c ap traffic", full_srv[..], 32);
                 let s_ap = derive(master[..], "s ap traffic", full_srv[..], 32);
 
-                // Send client flight: empty Certificate (if requested) + Finished
                 var cflight: u8[>..] = [];
                 if saw_cert_req {
-                    let empty_cert: u8[8] = [11, 0, 0, 4, 0, 0, 0, 0];
-                    cflight.append(empty_cert[..]);
-                    transcript.append(empty_cert[..]);
+                    if cli_cert_der.len > 0 && cli_key_sec1.len == 121 {
+                        // Send client Certificate (mTLS)
+                        var cert_msg: u8[>..] = [];
+                        cert_msg.push(11);
+                        put24(cert_msg, 1 + 3 + 3 + cli_cert_der.len + 2);
+                        cert_msg.push(0); // request context len = 0
+                        put24(cert_msg, 3 + cli_cert_der.len + 2);
+                        put24(cert_msg, cli_cert_der.len);
+                        cert_msg.append(cli_cert_der);
+                        put16(cert_msg, 0); // cert extensions len = 0
+                        cflight.append(cert_msg[..]);
+                        transcript.append(cert_msg[..]);
+
+                        // Send client CertificateVerify (ECDSA P-256)
+                        let ccv_h = sha256(transcript[..]);
+                        var signed_cli: u8[>..] = [];
+                        for _ in 64 { signed_cli.push(32); }
+                        signed_cli.append("TLS 1.3, client CertificateVerify");
+                        signed_cli.push(0);
+                        signed_cli.append(ccv_h[..]);
+                        var csig: u8[>..] = [];
+                        if !ecdsa_sign_p256(cli_key_sec1[7..39], cli_key_sec1[56..121], signed_cli[..], csig) { return false; }
+                        var cv_msg: u8[>..] = [];
+                        cv_msg.push(15);
+                        put24(cv_msg, 4 + csig.len);
+                        put16(cv_msg, 0x0403);
+                        put16(cv_msg, csig.len);
+                        cv_msg.append(csig[..]);
+                        cflight.append(cv_msg[..]);
+                        transcript.append(cv_msg[..]);
+                    } else {
+                        let empty_cert: u8[8] = [11, 0, 0, 4, 0, 0, 0, 0];
+                        cflight.append(empty_cert[..]);
+                        transcript.append(empty_cert[..]);
+                    }
                 }
                 let c_fk = derive(c_hs[..], "finished", "", 32);
                 let c_fh = sha256(transcript[..]);
@@ -1598,4 +1633,9 @@ fn tls13_client_handshake(fd: i64, host: const u8[:], ca_cert_der: const u8[:], 
         }
     }
     return false;
+}
+
+// Pure-K RFC 8446 TLS 1.3 Client Handshake (verified against ca_cert_der).
+fn tls13_client_handshake(fd: i64, host: const u8[:], ca_cert_der: const u8[:], ch: Channel&) -> bool {
+    return tls13_client_handshake_mtls(fd, host, ca_cert_der, "", "", ch);
 }

@@ -32,7 +32,7 @@ struct DrivePool {
 }
 
 fn is_remote_drive(root: const u8[:]) -> bool {
-    return starts_with(root, "http://");
+    return starts_with(root, "http://") || starts_with(root, "https://");
 }
 
 struct ReadMetrics {

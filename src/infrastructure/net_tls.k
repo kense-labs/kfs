@@ -15,7 +15,7 @@ import kboot_http;
 import kboot_orm;
 import crypto_tls;
 
-let MAX_BODY_BYTES: i64 = 67108864; // 64 MiB per HTTP request / part
+let MAX_BODY_BYTES: i64 = 268435456; // 256 MiB per single HTTP part (streaming multipart supports unlimited object sizes)
 
 // ---------------------------------------------------------------------------
 // 1. OS Signals, Filesystem & Online SQLite Snapshot (`VACUUM INTO`)

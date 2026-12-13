@@ -10,10 +10,23 @@ import base64;
 import kboot_ddd;
 import kboot_auth;
 import kboot_http;
+import crypto_tls;
 import src.infrastructure.crypto_hash;
+
+// Process-global Pure-K TLS 1.3 / mTLS client credentials for outbound https:// RPC, KMS, Replication & Webhooks
+var g_tls_ca_der: u8[..4095] = "";
+var g_tls_cli_der: u8[..4095] = "";
+var g_tls_cli_key: u8[..255] = "";
+
+fn set_tls_client_pki(ca_der: const u8[:], cli_der: const u8[:], cli_key: const u8[:]) {
+    g_tls_ca_der = kboot_ddd::clip(ca_der, 4095);
+    g_tls_cli_der = kboot_ddd::clip(cli_der, 4095);
+    g_tls_cli_key = kboot_ddd::clip(cli_key, 255);
+}
 
 struct ParsedUrl {
     valid: bool = false,
+    is_tls: bool = false,
     host: u8[..127] = "",
     port: i32 = 80,
     path: u8[..511] = "/",
@@ -21,8 +34,11 @@ struct ParsedUrl {
 
 fn parse_http_url(raw: const u8[:], out: ParsedUrl&) -> bool {
     out = ParsedUrl { .. };
-    if !starts_with(raw, "http://") { return false; }
-    let rest = raw[7..];
+    let is_tls = starts_with(raw, "https://");
+    if !is_tls && !starts_with(raw, "http://") { return false; }
+    out.is_tls = is_tls;
+    let rest = if is_tls { raw[8..] } else { raw[7..] };
+    let def_port: i32 = if is_tls { 443 } else { 80 };
     let slash = find(rest, "/");
     let hostport = if slash < 0 { rest } else { rest[..slash] };
     let path = if slash < 0 { "/" } else { rest[slash..] };
@@ -36,7 +52,7 @@ fn parse_http_url(raw: const u8[:], out: ParsedUrl&) -> bool {
         out.port = p as! i32;
     } else {
         out.host = kboot_ddd::clip(hostport, 127);
-        out.port = 80;
+        out.port = def_port;
     }
     out.path = kboot_ddd::clip(path, 511);
     out.valid = true;
@@ -63,7 +79,19 @@ fn decode_chunked_resp(raw: const u8[:], out: u8[>..]&) -> bool {
     return true;
 }
 
-// Perform a synchronous HTTP/1.1 request. Returns HTTP status code (>= 100), or -1 on transport failure.
+fn tls_write_chunked(fd: i64, ch: crypto_tls::Channel&, data: const u8[:]) -> bool {
+    var off: i64 = 0;
+    while off < data.len {
+        let rem = data.len - off;
+        let take = if rem > 16000 { 16000 } else { rem };
+        if !crypto_tls::send(fd, ch, data[off..off + take]) { return false; }
+        off += take;
+    }
+    return true;
+}
+
+// Perform a synchronous HTTP/1.1 or Pure-K TLS 1.3 / mTLS request.
+// Returns HTTP status code (>= 100), or -1 on transport/TLS verification failure.
 fn http_call(method: const u8[:], url: const u8[:], extra_headers: const u8[:],
              req_body: const u8[:], timeout_ms: i32, resp_body_out: u8[>..]&) -> i32 {
     resp_body_out.clear();
@@ -84,12 +112,29 @@ fn http_call(method: const u8[:], url: const u8[:], extra_headers: const u8[:],
     if req_body.len > 0 {
         req_buf.append(req_body);
     }
-    if !net::write_all(fd, req_buf[..]) { return -1; }
 
     var raw: u8[>..] = [];
-    while raw.len < 67108864 {
-        let n = net::read(fd, raw, 65536);
-        if n <= 0 { break; }
+    if pu.is_tls {
+        var ch = crypto_tls::Channel { .. };
+        if !crypto_tls::tls13_client_handshake_mtls(
+            fd, pu.host[..], g_tls_ca_der[..], g_tls_cli_der[..], g_tls_cli_key[..], ch
+        ) {
+            return -1;
+        }
+        if !tls_write_chunked(fd, ch, req_buf[..]) { return -1; }
+        var chunk: u8[>..] = [];
+        while raw.len < 268435456 {
+            chunk.clear();
+            if !crypto_tls::receive(fd, ch, chunk) { break; }
+            if chunk.len > 0 { raw.append(chunk[..]); }
+        }
+        let _ = crypto_tls::shutdown(fd, ch);
+    } else {
+        if !net::write_all(fd, req_buf[..]) { return -1; }
+        while raw.len < 268435456 {
+            let n = net::read(fd, raw, 65536);
+            if n <= 0 { break; }
+        }
     }
     let sep = find(raw[..], "\r\n\r\n");
     if sep < 12 { return -1; }
