@@ -1,0 +1,63 @@
+KLOCK	1
+project	kfs	.	1.0.0	1f1d99605b5826f8c4184dd701f7eda022f5d97a11fce0fdc15c3d79791565e4
+path	kboot	../kboot/packages/kboot	0.6.0		0f465bb23b5aa5ec3501fac343914131a6ec26fb55fef0d93f979c5c2e6b3acf	
+path	kboot_ddd	../kboot/packages/kboot-ddd	0.5.0		dadcfc59dce70184927b3c97697e24c2df8386591c99207944a263b72cb1d502	
+path	kboot_config	../kboot/packages/kboot-config	0.5.0		4b94561a8345060fe26ab3273edbaa93e73be64dd3db5bca7988a3544e8ba8ef	
+path	kboot_auth	../kboot/packages/kboot-auth	0.5.0		d2c2b5e51b62b83477584693cafaf5c2e7e386a93234f430df25d65992b1b247	
+path	kboot_http	../kboot/packages/kboot-http	0.5.0		625577c4326b29c112a6edc7312b8e5d29447fa43181af2242100e6fac224b8d	
+path	kboot_orm	../kboot/packages/kboot-orm	0.5.0		50ee136396e2d8b37d5d3085455aa89a508f3d9c6385259ef1c40b61ea9c0ad2	
+path	kboot_realtime	../kboot/packages/kboot-realtime	0.5.0		942a03c407a4c94d1bc1ad287b7380d9fb20f37456abc84942c26d4d2937a0f3	
+path	cordis_cli	vendor/cordis	1.0.0		f6fa62ff4c137de8c356581123272e5c121a41a74b9e623e0f6b93f934466c07	
+path	crypto_tls	vendor/k-crypto-tls	0.1.0		8e6d42d2f452b791f6235601a2d08287f1aafd69df8128ba0760ce550cf1582c	
+path	kboot_validation	../kboot/packages/kboot-validation	0.5.0		2cc6742bf632f516757aa64ceee7e7ea18c58ccfaee4552a8e5b2515c4441176	
+path	kboot_queue	../kboot/packages/kboot-queue	0.5.0		41e9b75a352803716973787f5c658d6d3f5579e0333265f611f5ac1a6caf565b	
+path	kboot_workflow	../kboot/packages/kboot-workflow	0.5.0		6dd00a72cd0d75bb5868ffacb51376881c8cab4c8a82901065ca06de81829015	
+path	kboot_inertia	../kboot/packages/kboot-inertia	0.5.0		ad2751f2c21978ca584660d6a81e27e4e7141b591798c97452b420a3cc7faa3d	
+path	kboot_cli	../kboot/packages/kboot-cli	0.6.0		a13df6fd03a9eaabc3b8e71834563a0bc882a24bee74742f92e1d4340e9cd16d	
+path	kboot_mesh	../kboot/packages/kboot-mesh	0.6.0		6b1115a7e1959272dce0253f1de0fde9c8ab32e6c12fd1fc6e847ef7483a5039	
+edge	0	1	run	
+edge	0	2	run	
+edge	0	3	run	
+edge	0	4	run	
+edge	0	5	run	
+edge	0	6	run	
+edge	0	7	run	
+edge	0	8	run	
+edge	0	9	run	
+edge	1	2	run	
+edge	1	3	run	
+edge	1	4	run	
+edge	1	10	run	
+edge	1	5	run	
+edge	1	6	run	
+edge	1	7	run	
+edge	1	11	run	
+edge	1	12	run	
+edge	1	13	run	
+edge	1	14	run	
+edge	1	15	run	
+edge	4	2	run	
+edge	5	2	run	
+edge	5	3	run	
+edge	5	10	run	
+edge	6	2	run	
+edge	7	2	run	
+edge	7	5	run	
+edge	10	2	run	
+edge	11	2	run	
+edge	11	6	run	
+edge	12	2	run	
+edge	12	6	run	
+edge	13	2	run	
+edge	13	5	run	
+edge	13	10	run	
+edge	14	2	run	
+edge	14	3	run	
+edge	14	6	run	
+edge	15	2	run	
+edge	15	3	run	
+edge	15	4	run	
+edge	15	10	run	
+edge	15	5	run	
+edge	15	6	run	
+checksum	985b06ffd9480aedc75f888b7018d12edfbcc5409c8f322ea7dd2d572d6c335e

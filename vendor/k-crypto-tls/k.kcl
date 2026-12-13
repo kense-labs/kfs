@@ -1,0 +1,10 @@
+package {
+    name = "crypto_tls"
+    version = "0.1.0"
+    license = "MIT"
+}
+dependencies {}
+dev_dependencies {}
+build { entry = "crypto_tls.k" output = "build" }
+test { directory = "tests" }
+verification { directory = "verification" }

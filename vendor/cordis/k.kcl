@@ -1,0 +1,9 @@
+package {
+    name = "cordis_cli"
+    version = "1.0.0"
+    license = "MIT"
+    description = "Cordis declarative CLI schema, parser, help, and completion engine for K."
+    edition = "2026"
+}
+toolchain { version = ">=0.4.0" }
+dependencies {}
