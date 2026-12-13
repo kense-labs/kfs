@@ -1,4 +1,6 @@
 build/
+dist/
+.tools/
 .k-state/
 kfs-data/
 *.db

@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v2.5.0)
+        type: string
+        default: v2.5.0
+      publish:
+        description: Publish a GitHub Release for the tag
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-kfs
+  cancel-in-progress: false
+
+jobs:
+  verify-tla:
+    name: Formal Verification (12 TLA+ Specs / 41 Invariants)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download TLA2Tools
+        run: |
+          mkdir -p .tools
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o .tools/tla2tools.jar
+      - name: Verify All 12 TLA+ Specs with TLC
+        run: |
+          set -euo pipefail
+          for spec in \
+            ErasureQuorumAndHeal \
+            ObjectCASAndVersioning \
+            MultipartUploadLifecycle \
+            ObjectLockWORM \
+            EncryptionEnvelopeAndKeyRotation \
+            BucketQuotaAndDeleteSafety \
+            DistributedShardAndPoolDecommission \
+            ReplicationAndEventOutbox \
+            StsSessionAndKmsEnvelope \
+            RaftMetadataConsensus \
+            StreamingMultipartAndRangeRead \
+            OutboxRetryAndRateLimitSafety; do
+            echo "=== Checking $spec ==="
+            java -XX:+UseParallelGC -cp .tools/tla2tools.jar tlc2.TLC \
+              -workers auto -cleanup \
+              -config "specs/tla/${spec}.cfg" "specs/tla/${spec}.tla"
+          done
+
+  build:
+    needs: verify-tla
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.3'
+      PLATFORM: ${{ matrix.platform }}
+      KBOOT_DIR: ../kboot
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kfs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kboot
+          ref: v1.1.0
+          path: kboot
+          persist-credentials: false
+      - name: Install SQLite3 headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends libsqlite3-dev
+      - name: Resolve release tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build, test, and package release bundle
+        working-directory: kfs
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: bash .github/release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kfs-${{ matrix.platform }}
+          path: kfs/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && inputs.publish)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish tested release archives
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="$INPUT_TAG"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]
+          for platform in linux-x64 linux-arm64 macos-arm64; do
+            test -s "kfs-${tag}-${platform}.tar.gz"
+          done
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber *.tar.gz SHA256SUMS
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "KFS $tag — 100% Pure-K Enterprise Object Storage" \
+              --generate-notes \
+              *.tar.gz SHA256SUMS
+          fi
