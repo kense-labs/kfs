@@ -110,7 +110,7 @@ let CLI_FLAGS: const cordis_cli::Flag[38] = [
     cordis_cli::Flag { command: CMD_KEYS_ROTATE, name: "old-key-id", kind: cordis_cli::TEXT, value_name: "ID", default_value: "k1", has_default: true, summary: "Current SSE-S3 key ID" },
     cordis_cli::Flag { command: CMD_KEYS_ROTATE, name: "new-key", kind: cordis_cli::TEXT, value_name: "KEY", required: true, summary: "New SSE-S3 master key" },
     cordis_cli::Flag { command: CMD_KEYS_ROTATE, name: "new-key-id", kind: cordis_cli::TEXT, value_name: "ID", default_value: "k2", has_default: true, summary: "New SSE-S3 key ID" },
-    cordis_cli::Flag { command: CMD_LIFECYCLE_RUN, name: "day-secs", kind: cordis_cli::INTEGER, value_name: "SEC", default_value: "86400", has_default: true, summary: "Seconds per lifecycle day (default 86400)" },
+    cordis_cli::Flag { name: "day-secs", kind: cordis_cli::INTEGER, value_name: "SEC", default_value: "86400", has_default: true, inherit: true, summary: "Seconds per lifecycle day (default 86400)" },
     cordis_cli::Flag { name: "file", kind: cordis_cli::TEXT, value_name: "PATH", inherit: true, summary: "Snapshot file path" },
     cordis_cli::Flag { command: CMD_SERVER, name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, summary: "Bind host address" },
     cordis_cli::Flag { command: CMD_SERVER, name: "cluster-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "", has_default: true, summary: "Shared HMAC secret for distributed peer shard & site RPC" },
@@ -222,7 +222,7 @@ fn read_stream_chunk(slot: i64, step_idx: i64, out: u8[>..]&) -> i32 {
     if item.part_idx < 0 || item.part_idx >= pcnt { return -1; }
     var pbuf: u8[>..] = [];
     var rmet = shard_store::ReadMetrics { .. };
-    let rerr = object_service::qry_read_one_part(g_server_ctx.pool, g_server_ctx.crypto, g_stream_slots[slot].parts[item.part_idx], pbuf, rmet);
+    let rerr = object_service::qry_read_one_part_ex(g_server_ctx.pool, g_server_ctx.crypto, g_stream_slots[slot].parts[item.part_idx], g_stream_slots[slot].spec.ssec_raw_key[..], pbuf, rmet);
     g_server_stats.bitrot_detected += rmet.bitrot_detected;
     g_server_stats.shards_repaired += rmet.repaired_shards;
     if kboot_ddd::is_err(rerr) { return -1; }
@@ -262,8 +262,22 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
 // Async HTTP/1.1 & Pure-K TLS 1.3 / mTLS Connection Workers
 // ---------------------------------------------------------------------------
 
+// Write HTTP response in 16 KiB chunks so macOS/Linux non-blocking send never stalls the event loop on multi-MiB bodies.
+async fn http_write_all_async(fd: i64, data: const u8[:], timeout_ms: i32) -> bool {
+    var off: i64 = 0;
+    while off < data.len {
+        let rem = data.len - off;
+        let take = if rem > 16384 { 16384 } else { rem };
+        let nw = await net::write_async(fd, data[off..off + take], timeout_ms);
+        if nw <= 0 { return false; }
+        off += nw;
+    }
+    return true;
+}
+
 async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
     defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
     var sent_100 = false;
@@ -290,14 +304,14 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
             let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
             return;
         }
-        if await net::write_async(fd, wbuf[..], 30000) <= 0 { free_stream_slot(stream_slot); break; }
+        if !(await http_write_all_async(fd, wbuf[..], 30000)) { free_stream_slot(stream_slot); break; }
         if stream_slot >= 0 {
             var step: i64 = 0;
             var ok_stream = true;
             while !is_cancelled() {
                 let rc = read_stream_chunk(stream_slot, step, wbuf);
                 if rc == 0 { break; }
-                if rc < 0 || await net::write_async(fd, wbuf[..], 30000) <= 0 { ok_stream = false; break; }
+                if rc < 0 || !(await http_write_all_async(fd, wbuf[..], 30000)) { ok_stream = false; break; }
                 step += 1;
             }
             if ok_stream && !stream_slot_complete(stream_slot) { ok_stream = false; }
@@ -322,6 +336,7 @@ async fn tls_send_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const u
 async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
                          srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
     defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var ch = crypto_tls::Channel { .. };
     var cli_cn: u8[>..] = [];
     var cli_org: u8[>..] = [];
@@ -409,13 +424,13 @@ async fn tls_worker(ch: channel::Channel<i64>, db: kboot_orm::Db,
     }
 }
 
-async fn lifecycle_bg_task(tick_ms: i32, db: kboot_orm::Db) {
+async fn lifecycle_bg_task(tick_ms: i32, day_secs: i64, db: kboot_orm::Db) {
     let corr = kboot_ddd::correlation_new("system", "lifecycle", "kfs");
     while !is_cancelled() {
         let _ = await delay_ms(tick_ms);
         if is_cancelled() { break; }
         var sum = admin_service::LifecycleSummary { .. };
-        let _ = admin_service::cmd_run_lifecycle_sweep(db, g_server_ctx.pool, kboot_ddd::now_ms(), 86400, corr, sum);
+        let _ = admin_service::cmd_run_lifecycle_sweep(db, g_server_ctx.pool, kboot_ddd::now_ms(), day_secs, corr, sum);
     }
 }
 
@@ -642,6 +657,8 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let audit_log = cordis_cli::get(app, inv, F_AUDIT_LOG);
     let tick_i, _ = cordis_cli::get_int(app, inv, F_TICK_MS);
     let tick_ms = if tick_i >= 200 { tick_i as! i32 } else { 5000 };
+    let day_i, _ = cordis_cli::get_int(app, inv, F_DAY_SECS);
+    let day_secs: i64 = if day_i > 0 { day_i } else { 86400 };
 
     raft_service::init_node_state(raft_id, raft_peers, g_raft_state);
 
@@ -667,7 +684,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
             prev_key_id: "",
             kms_endpoint: kboot_ddd::clip(kms_ep, 255),
             kms_token: kboot_ddd::clip(kms_tok, 127),
-            kms_key_name: kboot_ddd::clip(kms_key, 63),
+            kms_key_name: kboot_ddd::clip(kms_key, 127),
         },
     };
     g_server_stats = s3_router::ServerStats { .. };
@@ -699,7 +716,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
         tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
-        lifecycle_bg_task(tick_ms, db),
+        lifecycle_bg_task(tick_ms, day_secs, db),
         raft_bg_task(db),
         outbox_bg_task(db),
     ) { scope =>

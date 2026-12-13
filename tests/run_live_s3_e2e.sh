@@ -199,7 +199,7 @@ st, _, _ = s3_req("PUT", "/Bad_Bucket")
 assert st == 400, f"expected 400 invalid bucket, got {st}"
 st, _, _ = s3_req("PUT", "/app-bkt")
 assert st == 200
-st, _, _ = s3_req("PUT", "/app-bkt")
+st, _, _ = s3_req("PUT", "/app-bkt", b"<CreateBucketConfiguration><LocationConstraint>us-west-2</LocationConstraint></CreateBucketConfiguration>")
 assert st == 409, f"duplicate bucket expected 409, got {st}"
 
 # Binary 256 KiB payload + Content-MD5 + SHA256 checksum + custom metadata
@@ -307,29 +307,27 @@ print("  [OK] ListObjectsV2 delimiter/pagination + CopyObject (COPY & REPLACE di
 st, _, xb = s3_req("POST", "/app-bkt/mpu/final.bin?uploads")
 assert st == 200
 uid = ET.fromstring(xb).find("{http://s3.amazonaws.com/doc/2006-03-01/}UploadId").text
-p1, p2, p3 = os.urandom(32768), os.urandom(16384), os.urandom(8192)
+p1 = os.urandom(5 * 1024 * 1024)
 et1 = s3_req("PUT", f"/app-bkt/mpu/final.bin?partNumber=1&uploadId={uid}", p1)[1]["etag"].strip('"')
-et2 = s3_req("PUT", f"/app-bkt/mpu/final.bin?partNumber=2&uploadId={uid}", p2)[1]["etag"].strip('"')
-et3 = s3_req("PUT", f"/app-bkt/mpu/final.bin?partNumber=3&uploadId={uid}", p3)[1]["etag"].strip('"')
-# Part 4 via UploadPartCopy (first 1000 bytes of bin/data.bin)
-st, _, cpx = s3_req("PUT", f"/app-bkt/mpu/final.bin?partNumber=4&uploadId={uid}", headers={
+# Part 2 via UploadPartCopy (first 1000 bytes of bin/data.bin; last part may be < 5 MiB)
+st, _, cpx = s3_req("PUT", f"/app-bkt/mpu/final.bin?partNumber=2&uploadId={uid}", headers={
     "x-amz-copy-source": "/app-bkt/bin/data.bin",
     "x-amz-copy-source-range": "bytes=0-999",
 })
 assert st == 200
-et4 = ET.fromstring(cpx).find("{http://s3.amazonaws.com/doc/2006-03-01/}ETag").text.strip('"')
+et2 = ET.fromstring(cpx).find("{http://s3.amazonaws.com/doc/2006-03-01/}ETag").text.strip('"')
 # ListParts & ListMultipartUploads
 assert s3_req("GET", f"/app-bkt/mpu/final.bin?uploadId={uid}")[0] == 200
 assert uid.encode() in s3_req("GET", "/app-bkt?uploads")[2]
 # Complete
-comp_xml = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part><Part><PartNumber>3</PartNumber><ETag>{et3}</ETag></Part><Part><PartNumber>4</PartNumber><ETag>{et4}</ETag></Part></CompleteMultipartUpload>".encode()
+comp_xml = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>".encode()
 st, _, cx = s3_req("POST", f"/app-bkt/mpu/final.bin?uploadId={uid}", comp_xml)
 assert st == 200
 comp_etag = ET.fromstring(cx).find("{http://s3.amazonaws.com/doc/2006-03-01/}ETag").text.strip('"')
-exp_md5s = b"".join(hashlib.md5(p).digest() for p in [p1, p2, p3, blob[:1000]])
-assert comp_etag == hashlib.md5(exp_md5s).hexdigest() + "-4"
+exp_md5s = b"".join(hashlib.md5(p).digest() for p in [p1, blob[:1000]])
+assert comp_etag == hashlib.md5(exp_md5s).hexdigest() + "-2"
 st, _, got_mpu = s3_req("GET", "/app-bkt/mpu/final.bin")
-assert st == 200 and got_mpu == p1 + p2 + p3 + blob[:1000]
+assert st == 200 and got_mpu == p1 + blob[:1000]
 # Post-complete abort fails 404
 assert s3_req("DELETE", f"/app-bkt/mpu/final.bin?uploadId={uid}")[0] == 404
 # Abort flow
@@ -421,13 +419,13 @@ ssec_hdrs = {
     "x-amz-server-side-encryption-customer-key-MD5": ckey_md5,
 }
 assert s3_req("PUT", "/app-bkt/ssec.txt", b"customer-key-only-secret", ssec_hdrs)[0] == 200
-assert s3_req("GET", "/app-bkt/ssec.txt")[0] == 403 # missing key
+assert s3_req("GET", "/app-bkt/ssec.txt")[0] == 400 # missing key (AWS S3 400)
 wrong_k = os.urandom(32)
 assert s3_req("GET", "/app-bkt/ssec.txt", headers={
     "x-amz-server-side-encryption-customer-algorithm": "AES256",
     "x-amz-server-side-encryption-customer-key": base64.b64encode(wrong_k).decode(),
     "x-amz-server-side-encryption-customer-key-MD5": md5_b64(wrong_k),
-})[0] == 403
+})[0] == 400
 st, _, got_c = s3_req("GET", "/app-bkt/ssec.txt", headers=ssec_hdrs)
 assert st == 200 and got_c == b"customer-key-only-secret"
 print("  [OK] SSE-S3 zero-plaintext-on-disk + Live Key Rotation (k1->k2) + SSE-C verified")

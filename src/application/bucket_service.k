@@ -4,14 +4,23 @@
 namespace bucket_service;
 
 import std;
+import json;
 import kboot_ddd;
 import kboot_orm;
 import src.domain.bucket_ctx;
 import src.domain.iam_ctx;
 
 struct TagKV {
-    key: u8[..127] = "",
-    value: u8[..255] = "",
+    key: u8[..129] = "",
+    value: u8[..257] = "",
+}
+
+struct BucketConfig {
+    pab_set: bool = false,
+    sse_algo: u8[..15] = "",
+    kms_key_id: u8[..127] = "",
+    acl: u8[..31] = "private",
+    logging_xml: u8[..2047] = "",
 }
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
@@ -217,12 +226,16 @@ fn cmd_delete_bucket(db: const kboot_orm::Db&, name: const u8[:],
     let _ = kboot_orm::sqlite_bind_text(sd1, 1, name); let _ = kboot_orm::sqlite_step(sd1); kboot_orm::sqlite_finalize(sd1);
     let sd2, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_lifecycle_rules WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd2, 1, name); let _ = kboot_orm::sqlite_step(sd2); kboot_orm::sqlite_finalize(sd2);
+    let sd2e, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_lifecycle_ext WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd2e, 1, name); let _ = kboot_orm::sqlite_step(sd2e); kboot_orm::sqlite_finalize(sd2e);
     let sd_n, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_notifications WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd_n, 1, name); let _ = kboot_orm::sqlite_step(sd_n); kboot_orm::sqlite_finalize(sd_n);
-    let sd_r, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_rules WHERE src_bucket = ?");
+    let sd_r, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_rules WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd_r, 1, name); let _ = kboot_orm::sqlite_step(sd_r); kboot_orm::sqlite_finalize(sd_r);
-    let sd_rl, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_ledger WHERE src_bucket = ?");
+    let sd_rl, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_ledger WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd_rl, 1, name); let _ = kboot_orm::sqlite_step(sd_rl); kboot_orm::sqlite_finalize(sd_rl);
+    let sd_cfg, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_bucket_config WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_cfg, 1, name); let _ = kboot_orm::sqlite_step(sd_cfg); kboot_orm::sqlite_finalize(sd_cfg);
     let sd_e, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_ext WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd_e, 1, name); let _ = kboot_orm::sqlite_step(sd_e); kboot_orm::sqlite_finalize(sd_e);
     let sd_ot, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ?");
@@ -297,14 +310,15 @@ fn cmd_put_bucket_object_lock(db: const kboot_orm::Db&, name: const u8[:],
     let derr = bucket_ctx::bucket_set_default_retention(b, mode, days);
     if kboot_ddd::is_err(derr) { let _ = kboot_orm::db_rollback(db); return derr; }
 
-    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_buckets SET default_retention_mode = ?, default_retention_days = ?, version = ?, updated_at_ms = ? WHERE name = ? AND version = ?");
+    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_buckets SET object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, version = ?, updated_at_ms = ? WHERE name = ? AND version = ?");
     if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
-    let _ = kboot_orm::sqlite_bind_text(stmt, 1, b.default_retention_mode[..]);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 2, b.default_retention_days);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 3, b.meta.version);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 4, b.meta.updated_at_ms);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 5, name);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 6, old_ver);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, if b.object_lock_enabled { 1 } else { 0 });
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, b.default_retention_mode[..]);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 3, b.default_retention_days);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 4, b.meta.version);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 5, b.meta.updated_at_ms);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 6, name);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 7, old_ver);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
     if kboot_orm::sqlite_changes(db.handle) == 0 {
@@ -423,7 +437,7 @@ fn qry_get_bucket_tags(db: const kboot_orm::Db&, bucket: const u8[:], out: TagKV
     while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
         var k: u8[>..] = []; col_str(stmt, 0, k);
         var v: u8[>..] = []; col_str(stmt, 1, v);
-        out.push(TagKV { key: kboot_ddd::clip(k[..], 127), value: kboot_ddd::clip(v[..], 255) });
+        out.push(TagKV { key: kboot_ddd::clip(k[..], 129), value: kboot_ddd::clip(v[..], 257) });
     }
     kboot_orm::sqlite_finalize(stmt);
     return kboot_ddd::ok_err();
@@ -431,9 +445,17 @@ fn qry_get_bucket_tags(db: const kboot_orm::Db&, bucket: const u8[:], out: TagKV
 
 @kboot_ddd::CommandHandler("PutBucketTags")
 fn cmd_put_bucket_tags(db: const kboot_orm::Db&, bucket: const u8[:], tags: const TagKV[:]) -> kboot_ddd::DomainError {
+    if tags.len > 50 {
+        return kboot_ddd::err_validation("BadRequest", "Bucket tags cannot be greater than 50");
+    }
     for i in tags.len {
         if !bucket_ctx::tag_kv_valid(tags[i].key[..], tags[i].value[..]) {
             return kboot_ddd::err_validation("InvalidTag", "tag key or value contains invalid characters");
+        }
+        for j in (i + 1)..tags.len {
+            if tags[i].key[..] == tags[j].key[..] {
+                return kboot_ddd::err_validation("InvalidTag", "Cannot provide multiple Tags with the same key");
+            }
         }
     }
     let eb = kboot_orm::db_begin(db);
@@ -460,11 +482,40 @@ fn cmd_put_bucket_tags(db: const kboot_orm::Db&, bucket: const u8[:], tags: cons
     return db_commit_or_rollback(db);
 }
 
+fn lifecycle_tags_match(filter_tags_json: const u8[:], obj_tags: const TagKV[:]) -> bool {
+    if filter_tags_json.len == 0 { return true; }
+    var nodes: json::Node[>..] = [];
+    var jbuf: u8[>..] = [];
+    let doc, jerr = json::parse(filter_tags_json, nodes, jbuf);
+    if jerr.len > 0 || !doc { return false; }
+    match doc.val {
+        Arr => {
+            var cur = doc.first;
+            while cur {
+                let rk, okk = json::as_string(json::member(cur, "k"));
+                let rv, okv = json::as_string(json::member(cur, "v"));
+                if !okk || !okv { return false; }
+                var found = false;
+                for ti in obj_tags.len {
+                    if obj_tags[ti].key[..] == rk && obj_tags[ti].value[..] == rv {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found { return false; }
+                cur .= cur.next;
+            }
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+
 @kboot_ddd::QueryHandler("ListLifecycleRules")
 fn qry_list_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
                             out: bucket_ctx::LifecycleRule[>..]&) -> kboot_ddd::DomainError {
     let stmt, err = kboot_orm::db_prepare(db,
-        "SELECT rule_id, prefix, enabled, expiration_days, noncurrent_days, abort_mpu_days FROM kfs_lifecycle_rules WHERE bucket = ? ORDER BY rule_id ASC");
+        "SELECT r.rule_id, r.prefix, r.enabled, r.expiration_days, r.noncurrent_days, r.abort_mpu_days, COALESCE(e.expiration_date_sec, 0), COALESCE(e.expired_obj_delete_marker, 0), COALESCE(e.use_filter, 0), COALESCE(e.filter_tags_json, '') FROM kfs_lifecycle_rules r LEFT JOIN kfs_lifecycle_ext e ON e.bucket = r.bucket AND e.rule_id = r.rule_id WHERE r.bucket = ? ORDER BY COALESCE(e.rule_order, 0) ASC, r.rule_id ASC");
     if kboot_ddd::is_err(err) { return err; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
     while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
@@ -474,13 +525,21 @@ fn qry_list_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
         let exp = kboot_orm::sqlite_col_int(stmt, 3);
         let nc = kboot_orm::sqlite_col_int(stmt, 4);
         let mpu = kboot_orm::sqlite_col_int(stmt, 5);
+        let exp_dt = kboot_orm::sqlite_col_int(stmt, 6);
+        let exp_dm = kboot_orm::sqlite_col_int(stmt, 7) != 0;
+        let uf = kboot_orm::sqlite_col_int(stmt, 8) != 0;
+        var ftj: u8[>..] = []; col_str(stmt, 9, ftj);
         out.push(bucket_ctx::LifecycleRule {
-            id: kboot_ddd::clip(rid[..], 127),
+            id: kboot_ddd::clip(rid[..], 256),
             prefix: kboot_ddd::clip(pfx[..], 255),
             enabled: en,
             expiration_days: exp,
             noncurrent_days: nc,
             abort_mpu_days: mpu,
+            expiration_date_sec: exp_dt,
+            expired_object_delete_marker: exp_dm,
+            use_filter: uf,
+            filter_tags_json: kboot_ddd::clip(ftj[..], 1023),
         });
     }
     kboot_orm::sqlite_finalize(stmt);
@@ -493,6 +552,11 @@ fn cmd_put_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
     for i in rules.len {
         let verr = bucket_ctx::lifecycle_rule_validate(rules[i]);
         if kboot_ddd::is_err(verr) { return verr; }
+        for j in (i + 1)..rules.len {
+            if rules[i].id[..] == rules[j].id[..] {
+                return kboot_ddd::err_validation("lifecycle_id", "Rule ID must be unique");
+            }
+        }
     }
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
@@ -505,6 +569,11 @@ fn cmd_put_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
     let _ = kboot_orm::sqlite_bind_text(sdel, 1, bucket);
     let _ = kboot_orm::sqlite_step(sdel);
     kboot_orm::sqlite_finalize(sdel);
+
+    let sdele, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_lifecycle_ext WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sdele, 1, bucket);
+    let _ = kboot_orm::sqlite_step(sdele);
+    kboot_orm::sqlite_finalize(sdele);
 
     for i in rules.len {
         let sins, perr = kboot_orm::db_prepare(db,
@@ -519,6 +588,121 @@ fn cmd_put_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
         let _ = kboot_orm::sqlite_bind_int(sins, 7, rules[i].abort_mpu_days);
         let _ = kboot_orm::sqlite_step(sins);
         kboot_orm::sqlite_finalize(sins);
+
+        let sinse, perre = kboot_orm::db_prepare(db,
+            "INSERT INTO kfs_lifecycle_ext (bucket, rule_id, expiration_date_sec, expired_obj_delete_marker, use_filter, filter_tags_json, rule_order) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        if kboot_ddd::is_err(perre) { let _ = kboot_orm::db_rollback(db); return perre; }
+        let _ = kboot_orm::sqlite_bind_text(sinse, 1, bucket);
+        let _ = kboot_orm::sqlite_bind_text(sinse, 2, rules[i].id[..]);
+        let _ = kboot_orm::sqlite_bind_int(sinse, 3, rules[i].expiration_date_sec);
+        let _ = kboot_orm::sqlite_bind_int(sinse, 4, if rules[i].expired_object_delete_marker { 1 } else { 0 });
+        let _ = kboot_orm::sqlite_bind_int(sinse, 5, if rules[i].use_filter { 1 } else { 0 });
+        let _ = kboot_orm::sqlite_bind_text(sinse, 6, rules[i].filter_tags_json[..]);
+        let _ = kboot_orm::sqlite_bind_int(sinse, 7, i);
+        let _ = kboot_orm::sqlite_step(sinse);
+        kboot_orm::sqlite_finalize(sinse);
     }
+    return db_commit_or_rollback(db);
+}
+
+@kboot_ddd::QueryHandler("GetBucketConfig")
+fn qry_get_bucket_config(db: const kboot_orm::Db&, bucket: const u8[:], out: BucketConfig&) -> kboot_ddd::DomainError {
+    out = BucketConfig { .. };
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT pab_set, sse_algo, kms_key_id, acl, logging_xml FROM kfs_bucket_config WHERE bucket = ?");
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
+    if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        out.pab_set = kboot_orm::sqlite_col_int(stmt, 0) != 0;
+        var sa: u8[>..] = []; col_str(stmt, 1, sa); out.sse_algo = kboot_ddd::clip(sa[..], 15);
+        var kid: u8[>..] = []; col_str(stmt, 2, kid); out.kms_key_id = kboot_ddd::clip(kid[..], 127);
+        var acl: u8[>..] = []; col_str(stmt, 3, acl); out.acl = kboot_ddd::clip(if acl.len > 0 { acl[..] } else { "private" }, 31);
+        var lx: u8[>..] = []; col_str(stmt, 4, lx); out.logging_xml = kboot_ddd::clip(lx[..], 2047);
+    }
+    kboot_orm::sqlite_finalize(stmt);
+    return kboot_ddd::ok_err();
+}
+
+fn ensure_bucket_config_row(db: const kboot_orm::Db&, bucket: const u8[:]) {
+    let si, perr = kboot_orm::db_prepare(db, "INSERT OR IGNORE INTO kfs_bucket_config (bucket) VALUES (?)");
+    if !kboot_ddd::is_err(perr) {
+        let _ = kboot_orm::sqlite_bind_text(si, 1, bucket);
+        let _ = kboot_orm::sqlite_step(si);
+        kboot_orm::sqlite_finalize(si);
+    }
+}
+
+@kboot_ddd::CommandHandler("SetBucketPabFlag")
+fn cmd_set_bucket_pab_flag(db: const kboot_orm::Db&, bucket: const u8[:], is_set: bool) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    ensure_bucket_config_row(db, bucket);
+    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_bucket_config SET pab_set = ? WHERE bucket = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, if is_set { 1 } else { 0 });
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, bucket);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
+    return db_commit_or_rollback(db);
+}
+
+@kboot_ddd::CommandHandler("PutBucketEncryption")
+fn cmd_put_bucket_encryption(db: const kboot_orm::Db&, bucket: const u8[:],
+                             sse_algo: const u8[:], kms_key_id: const u8[:]) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    var b = bucket_ctx::BucketAggregate { .. };
+    let found, qerr = qry_get_bucket(db, bucket, b);
+    if kboot_ddd::is_err(qerr) { let _ = kboot_orm::db_rollback(db); return qerr; }
+    if !found { let _ = kboot_orm::db_rollback(db); return kboot_ddd::err_not_found("NoSuchBucket", bucket); }
+    ensure_bucket_config_row(db, bucket);
+    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_bucket_config SET sse_algo = ?, kms_key_id = ? WHERE bucket = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, sse_algo);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, kms_key_id);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 3, bucket);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
+    return db_commit_or_rollback(db);
+}
+
+@kboot_ddd::CommandHandler("DeleteBucketEncryption")
+fn cmd_delete_bucket_encryption(db: const kboot_orm::Db&, bucket: const u8[:]) -> kboot_ddd::DomainError {
+    return cmd_put_bucket_encryption(db, bucket, "", "");
+}
+
+@kboot_ddd::CommandHandler("PutBucketAcl")
+fn cmd_put_bucket_acl(db: const kboot_orm::Db&, bucket: const u8[:], acl: const u8[:]) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    var b = bucket_ctx::BucketAggregate { .. };
+    let found, qerr = qry_get_bucket(db, bucket, b);
+    if kboot_ddd::is_err(qerr) { let _ = kboot_orm::db_rollback(db); return qerr; }
+    if !found { let _ = kboot_orm::db_rollback(db); return kboot_ddd::err_not_found("NoSuchBucket", bucket); }
+    ensure_bucket_config_row(db, bucket);
+    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_bucket_config SET acl = ? WHERE bucket = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, acl);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, bucket);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
+    return db_commit_or_rollback(db);
+}
+
+@kboot_ddd::CommandHandler("PutBucketLogging")
+fn cmd_put_bucket_logging(db: const kboot_orm::Db&, bucket: const u8[:], logging_xml: const u8[:]) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    var b = bucket_ctx::BucketAggregate { .. };
+    let found, qerr = qry_get_bucket(db, bucket, b);
+    if kboot_ddd::is_err(qerr) { let _ = kboot_orm::db_rollback(db); return qerr; }
+    if !found { let _ = kboot_orm::db_rollback(db); return kboot_ddd::err_not_found("NoSuchBucket", bucket); }
+    ensure_bucket_config_row(db, bucket);
+    let stmt, perr = kboot_orm::db_prepare(db, "UPDATE kfs_bucket_config SET logging_xml = ? WHERE bucket = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, logging_xml);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, bucket);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
     return db_commit_or_rollback(db);
 }

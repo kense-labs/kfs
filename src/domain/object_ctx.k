@@ -135,20 +135,20 @@ fn etag_matches(header_etag: const u8[:], exists_live: bool, current_etag: const
 }
 
 // Evaluate S3 Conditional Write preconditions (`If-None-Match` and `If-Match`) on PutObject / CompleteMultipartUpload.
-// Returns 0 = proceed, 412 = PreconditionFailed.
+// Returns 0 = proceed, 404 = NoSuchKey, 412 = PreconditionFailed, 501 = NotImplemented.
 @kboot_ddd::Invariant("conditional_write_precondition")
 fn eval_conditional_write(if_none_match: const u8[:], if_match: const u8[:],
                           exists_live: bool, current_etag: const u8[:]) -> i32 {
     let inm = trim(if_none_match);
     if inm.len > 0 {
-        if inm == "*" {
-            if exists_live { return 412; }
-        } else if etag_matches(inm, exists_live, current_etag) {
-            return 412;
+        if inm != "*" {
+            return 501;
         }
+        if exists_live { return 412; }
     }
     let im = trim(if_match);
     if im.len > 0 {
+        if !exists_live { return 404; }
         if !etag_matches(im, exists_live, current_etag) {
             return 412;
         }
@@ -205,7 +205,7 @@ struct ObjectAggregate {
     content_type: u8[..127] = "application/octet-stream",
     user_meta_json: u8[..2047] = "{}",
     sse_mode: u8[..15] = "NONE",
-    sse_key_id: u8[..31] = "",
+    sse_key_id: u8[..127] = "",
     ssec_key_md5: u8[..32] = "",
     erasure_k: i64 = 1,
     erasure_m: i64 = 0,
@@ -261,8 +261,9 @@ fn worm_update_retention(obj: ObjectAggregate&, new_mode: const u8[:], new_until
         }
     } else if obj.retention_mode[..] == "GOVERNANCE" && obj.retain_until_sec > now_sec {
         let shortening = new_until_sec < obj.retain_until_sec;
-        if shortening && !(bypass_governance && caller_can_bypass) {
-            return kboot_ddd::err_forbidden("Access Denied: governance bypass required to shorten GOVERNANCE retention");
+        let changing_mode = new_mode != "GOVERNANCE";
+        if (shortening || changing_mode) && !(bypass_governance && caller_can_bypass) {
+            return kboot_ddd::err_forbidden("Access Denied: governance bypass required to modify GOVERNANCE retention");
         }
     }
     obj.retention_mode = kboot_ddd::clip(new_mode, 15);

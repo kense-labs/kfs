@@ -92,22 +92,28 @@ struct PublicAccessBlock {
 
 @kboot_ddd::ValueObject("LifecycleRule")
 struct LifecycleRule {
-    id: u8[..127] = "",
+    id: u8[..256] = "",
     prefix: u8[..255] = "",
     enabled: bool = true,
     expiration_days: i64 = 0,
     noncurrent_days: i64 = 0,
     abort_mpu_days: i64 = 0,
+    expiration_date_sec: i64 = 0,
+    expired_object_delete_marker: bool = false,
+    use_filter: bool = false,
+    filter_tags_json: u8[..1023] = "",
+    invalid_days: bool = false,
 }
 
 fn lifecycle_rule_validate(r: const LifecycleRule&) -> kboot_ddd::DomainError {
     if !lifecycle_rule_id_valid(r.id[..]) {
         return kboot_ddd::err_validation("lifecycle_id", "lifecycle rule ID must be 1..255 printable chars");
     }
-    if r.expiration_days < 0 || r.noncurrent_days < 0 || r.abort_mpu_days < 0 {
-        return kboot_ddd::err_validation("lifecycle_days", "lifecycle days must be >= 0");
+    if r.invalid_days || r.expiration_days < 0 || r.noncurrent_days < 0 || r.abort_mpu_days < 0 {
+        return kboot_ddd::err_validation("lifecycle_days", "lifecycle days must be > 0");
     }
-    if r.expiration_days == 0 && r.noncurrent_days == 0 && r.abort_mpu_days == 0 {
+    if r.expiration_days == 0 && r.noncurrent_days == 0 && r.abort_mpu_days == 0 &&
+       r.expiration_date_sec == 0 && !r.expired_object_delete_marker {
         return kboot_ddd::err_validation("lifecycle_action", "lifecycle rule must specify at least one action");
     }
     return kboot_ddd::ok_err();
@@ -200,7 +206,10 @@ fn bucket_set_versioning(b: BucketAggregate&, new_status: const u8[:],
 @kboot_ddd::Invariant("object_lock_config")
 fn bucket_set_default_retention(b: BucketAggregate&, mode: const u8[:], days: i64) -> kboot_ddd::DomainError {
     if !b.object_lock_enabled {
-        return kboot_ddd::err_invariant("object_lock_disabled", "Object Lock is not enabled on this bucket");
+        if b.versioning[..] != "Enabled" {
+            return kboot_ddd::err_conflict("InvalidBucketState", "Versioning must be 'Enabled' on the bucket to apply an Object Lock configuration");
+        }
+        b.object_lock_enabled = true;
     }
     if mode.len == 0 && days == 0 {
         b.default_retention_mode = "";
@@ -209,10 +218,10 @@ fn bucket_set_default_retention(b: BucketAggregate&, mode: const u8[:], days: i6
         return kboot_ddd::ok_err();
     }
     if mode != "GOVERNANCE" && mode != "COMPLIANCE" {
-        return kboot_ddd::err_validation("mode", "retention mode must be GOVERNANCE or COMPLIANCE");
+        return kboot_ddd::err_validation("MalformedXML", "retention mode must be GOVERNANCE or COMPLIANCE");
     }
     if days <= 0 || days > 36500 {
-        return kboot_ddd::err_validation("days", "default retention days must be in 1..36500");
+        return kboot_ddd::err_validation("InvalidArgument", "default retention days must be in 1..36500");
     }
     b.default_retention_mode = kboot_ddd::clip(mode, 15);
     b.default_retention_days = days;

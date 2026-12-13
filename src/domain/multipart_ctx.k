@@ -30,7 +30,7 @@ struct MultipartUploadAggregate {
     content_type: u8[..127] = "application/octet-stream",
     user_meta_json: u8[..2047] = "{}",
     sse_mode: u8[..15] = "NONE",
-    sse_key_id: u8[..31] = "",
+    sse_key_id: u8[..127] = "",
     ssec_key_md5: u8[..32] = "",
     status: u8[..15] = "Active", // Active | Completed | Aborted
 }
@@ -49,6 +49,10 @@ struct MultipartPart {
 struct CompletedPartSpec {
     part_number: i64 = 0,
     etag: u8[..63] = "",
+    checksum_sha256: u8[..63] = "",
+    checksum_crc64nvme: u8[..31] = "",
+    checksum_crc32: u8[..31] = "",
+    checksum_crc32c: u8[..31] = "",
 }
 
 @kboot_ddd::Invariant("valid_part_number")
@@ -77,7 +81,7 @@ fn multipart_create(bucket: const u8[:], key: const u8[:], content_type: const u
         content_type: kboot_ddd::clip(ct, 127),
         user_meta_json: kboot_ddd::clip(um, 2047),
         sse_mode: kboot_ddd::clip(sm, 15),
-        sse_key_id: kboot_ddd::clip(sse_key_id, 31),
+        sse_key_id: kboot_ddd::clip(sse_key_id, 127),
         ssec_key_md5: kboot_ddd::clip(ssec_key_md5, 32),
         status: "Active",
     };
@@ -130,6 +134,25 @@ fn validate_complete_parts(requested: const CompletedPartSpec[:],
         }
         if !matched {
             return kboot_ddd::err_validation("InvalidPart", "One or more specified parts could not be found or ETag mismatch");
+        }
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Enforce S3 minimum non-last part size (5 MiB) when completing multi-part uploads via S3 HTTP API.
+fn validate_complete_part_min_sizes(requested: const CompletedPartSpec[:],
+                                    uploaded: const MultipartPart[:],
+                                    min_part_bytes: i64) -> kboot_ddd::DomainError {
+    if requested.len <= 1 || min_part_bytes <= 0 { return kboot_ddd::ok_err(); }
+    for i in (requested.len - 1) {
+        let pnum = requested[i].part_number;
+        for j in uploaded.len {
+            if uploaded[j].part_number == pnum {
+                if uploaded[j].size_bytes < min_part_bytes {
+                    return kboot_ddd::err_validation("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size.");
+                }
+                break;
+            }
         }
     }
     return kboot_ddd::ok_err();

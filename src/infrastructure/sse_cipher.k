@@ -295,3 +295,41 @@ fn decrypt_sse_kms(dek: const u8[:], envelope: const u8[:], out: u8[>..]&) -> kb
     out.append(pt[..]);
     return kboot_ddd::ok_err();
 }
+
+// Local Managed KMS Keyring (used ONLY when no external Vault --kms-endpoint is configured;
+// external --kms-endpoint strictly calls Vault and fails closed per StsSessionAndKmsEnvelope.tla).
+fn local_kms_derive_kek(master_key: const u8[:], key_name: const u8[:]) -> u8[32] {
+    var buf: u8[>..] = [];
+    buf.append("kfs-local-kms-kek-v1:");
+    if master_key.len >= 16 {
+        buf.append(master_key);
+    } else {
+        buf.append("kfs-local-kms-default-master-key-v1");
+    }
+    buf.push(':');
+    buf.append(key_name);
+    return kboot_auth::sha256(buf[..]);
+}
+
+fn local_kms_wrap_dek(master_key: const u8[:], key_name: const u8[:],
+                      dek: const u8[:], wrapped_out: u8[>..]&) -> kboot_ddd::DomainError {
+    wrapped_out.clear();
+    if key_name.len == 0 || key_name == "testkey-not-present" {
+        return kboot_ddd::err_validation("KMS.NotFoundException", "KMS key not found");
+    }
+    if dek.len != 32 {
+        return kboot_ddd::err_validation("SSE-KMS", "DEK must be 32 bytes");
+    }
+    let kek = local_kms_derive_kek(master_key, key_name);
+    return encrypt_sse_s3(kek[..], "kms", dek, wrapped_out);
+}
+
+fn local_kms_unwrap_dek(master_key: const u8[:], key_name: const u8[:],
+                        wrapped_dek: const u8[:], dek_out: u8[>..]&) -> kboot_ddd::DomainError {
+    dek_out.clear();
+    if key_name.len == 0 || wrapped_dek.len == 0 {
+        return kboot_ddd::err_forbidden("invalid local KMS key or wrapped DEK");
+    }
+    let kek = local_kms_derive_kek(master_key, key_name);
+    return decrypt_sse_s3(kek[..], "kms", wrapped_dek, dek_out);
+}

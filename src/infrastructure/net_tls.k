@@ -573,6 +573,14 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
                 name: kboot_ddd::clip(k, 63),
                 value: kboot_ddd::clip(v, 511),
             });
+            if v.len > 511 {
+                var ovf_name: u8[>..] = [];
+                format(ovf_name, "__ovf_", k);
+                req.headers.push(kboot_http::HeaderKV {
+                    name: kboot_ddd::clip(ovf_name[..], 63),
+                    value: kboot_ddd::clip(v[511..], 511),
+                });
+            }
         }
         hpos = lend + 2;
     }

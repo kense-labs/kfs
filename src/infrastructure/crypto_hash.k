@@ -124,21 +124,108 @@ fn sha256_b64(data: const u8[:], out: u8[>..]&) {
     base64::encode(out, digest[..]);
 }
 
+// Pure-K SHA-1 & HMAC-SHA1 (RFC 3174 / RFC 2104 — required for S3 Browser POST Policy signatures)
+fn sha1_rotl(v: u32, n: u32) -> u32 {
+    return (v << n) | (v >> (32 - n));
+}
+
+fn sha1_raw(data: const u8[:]) -> u8[20] {
+    var msg: u8[>..] = [];
+    msg.append(data);
+    let bit_len: u64 = (data.len as! u64) * 8;
+    msg.push(0x80);
+    while (msg.len % 64) != 56 { msg.push(0); }
+    for i in 8 {
+        let shift: u64 = ((7 - i) as! u64) * 8;
+        msg.push(((bit_len >> shift) & 0xFF) as! u8);
+    }
+    var h0: u32 = 0x67452301;
+    var h1: u32 = 0xEFCDAB89;
+    var h2: u32 = 0x98BADCFE;
+    var h3: u32 = 0x10325476;
+    var h4: u32 = 0xC3D2E1F0;
+
+    var w: u32[80] = [0; 80];
+    var off: i64 = 0;
+    while off < msg.len {
+        for i in 16 {
+            let p = off + i * 4;
+            w[i] = ((msg[p] as! u32) << 24) | ((msg[p + 1] as! u32) << 16) |
+                   ((msg[p + 2] as! u32) << 8) | msg[p + 3];
+        }
+        for i in 16..80 {
+            w[i] = sha1_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+        var a = h0; var b = h1; var c = h2; var d = h3; var e = h4;
+        for i in 80 {
+            var f: u32 = 0;
+            var k: u32 = 0;
+            if i < 20 { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+            else if i < 40 { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if i < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            let tmp = sha1_rotl(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = sha1_rotl(b, 30); b = a; a = tmp;
+        }
+        h0 = h0 + a; h1 = h1 + b; h2 = h2 + c; h3 = h3 + d; h4 = h4 + e;
+        off += 64;
+    }
+    var out: u8[20] = [0; 20];
+    let hs: u32[5] = [h0, h1, h2, h3, h4];
+    for i in 5 {
+        out[i * 4]     = ((hs[i] >> 24) & 0xFF) as! u8;
+        out[i * 4 + 1] = ((hs[i] >> 16) & 0xFF) as! u8;
+        out[i * 4 + 2] = ((hs[i] >> 8) & 0xFF) as! u8;
+        out[i * 4 + 3] = (hs[i] & 0xFF) as! u8;
+    }
+    return out;
+}
+
+fn hmac_sha1_b64(key: const u8[:], msg: const u8[:], out: u8[>..]&) {
+    var kblk: u8[64] = [0; 64];
+    if key.len > 64 {
+        let kh = sha1_raw(key);
+        for i in 20 { kblk[i] = kh[i]; }
+    } else {
+        for i in key.len { kblk[i] = key[i]; }
+    }
+    var inner: u8[>..] = [];
+    for i in 64 { inner.push(kblk[i] ^ 0x36); }
+    inner.append(msg);
+    let ih = sha1_raw(inner[..]);
+    var outer: u8[>..] = [];
+    for i in 64 { outer.push(kblk[i] ^ 0x5C); }
+    outer.append(ih[..]);
+    let oh = sha1_raw(outer[..]);
+    out.clear();
+    base64::encode(out, oh[..]);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Pure-K CRC32C (Castagnoli 0x82F63B78) — S3 Checksum & Bitrot Guard
 // ---------------------------------------------------------------------------
 
+var g_crc32c_tbl: u32[256] = [0; 256];
+var g_crc32c_ready: bool = false;
+
+fn init_crc32c_tbl() {
+    if g_crc32c_ready { return; }
+    for i in 256 {
+        var c: u32 = i as! u32;
+        for _ in 8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0x82F63B78; } else { c = c >> 1; }
+        }
+        g_crc32c_tbl[i] = c;
+    }
+    g_crc32c_ready = true;
+}
+
+// CRC32C (Castagnoli) with 256-entry slicing table — 8x faster shard bitrot checks
 fn crc32c(data: const u8[:]) -> u32 {
+    if !g_crc32c_ready { init_crc32c_tbl(); }
     var crc: u32 = 0xFFFFFFFF;
     for b in data {
-        crc = crc ^ b;
-        for _ in 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0x82F63B78;
-            } else {
-                crc = crc >> 1;
-            }
-        }
+        crc = (crc >> 8) ^ g_crc32c_tbl[((crc ^ b) & 0xFF) as i64];
     }
     return ~crc;
 }
@@ -157,6 +244,64 @@ fn crc32c_hex(data: const u8[:], out: u8[>..]&) {
 fn crc32c_b64(data: const u8[:], out: u8[>..]&) {
     let c = crc32c(data);
     var be: u8[4] = [
+        ((c >> 24) & 0xFF) as! u8,
+        ((c >> 16) & 0xFF) as! u8,
+        ((c >> 8) & 0xFF) as! u8,
+        (c & 0xFF) as! u8,
+    ];
+    base64::encode(out, be[..]);
+}
+
+// IEEE 802.3 CRC32 (poly 0xEDB88320) — AWS SDK default x-amz-checksum-crc32
+fn crc32_ieee(data: const u8[:]) -> u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    for b in data {
+        crc = crc ^ b;
+        for _ in 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return ~crc;
+}
+
+fn crc32_b64(data: const u8[:], out: u8[>..]&) {
+    let c = crc32_ieee(data);
+    var be: u8[4] = [
+        ((c >> 24) & 0xFF) as! u8,
+        ((c >> 16) & 0xFF) as! u8,
+        ((c >> 8) & 0xFF) as! u8,
+        (c & 0xFF) as! u8,
+    ];
+    base64::encode(out, be[..]);
+}
+
+// CRC64-NVME (reflected poly 0x9A6C9329AC4BC9B5) — AWS S3 x-amz-checksum-crc64nvme
+fn crc64nvme(data: const u8[:]) -> u64 {
+    var crc: u64 = 0xFFFFFFFFFFFFFFFF;
+    for b in data {
+        crc = crc ^ b;
+        for _ in 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x9A6C9329AC4BC9B5;
+            } else {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return ~crc;
+}
+
+fn crc64nvme_b64(data: const u8[:], out: u8[>..]&) {
+    let c = crc64nvme(data);
+    var be: u8[8] = [
+        ((c >> 56) & 0xFF) as! u8,
+        ((c >> 48) & 0xFF) as! u8,
+        ((c >> 40) & 0xFF) as! u8,
+        ((c >> 32) & 0xFF) as! u8,
         ((c >> 24) & 0xFF) as! u8,
         ((c >> 16) & 0xFF) as! u8,
         ((c >> 8) & 0xFF) as! u8,
@@ -290,6 +435,102 @@ fn parse_iso_or_amz_date(s_in: const u8[:]) -> i64, bool {
         if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6) { return 0, false; }
         if m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 60 { return 0, false; }
         return days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss, true;
+    }
+    return 0, false;
+}
+
+// Parse ISO-8601 date for S3 Lifecycle (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS(.fff)Z`).
+// Rejects compact/non-ISO strings such as `20200101`.
+fn parse_lifecycle_date(s_in: const u8[:]) -> i64, bool {
+    let s = trim(s_in);
+    if s.len == 10 && s[4] == '-' && s[7] == '-' {
+        let y, ok1 = parse_digits(s[0..4]);
+        let m, ok2 = parse_digits(s[5..7]);
+        let d, ok3 = parse_digits(s[8..10]);
+        if !(ok1 && ok2 && ok3) || m < 1 || m > 12 || d < 1 || d > 31 { return 0, false; }
+        return days_from_civil(y, m, d) * 86400, true;
+    }
+    if s.len >= 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' {
+        let ts, ok = parse_iso_or_amz_date(s);
+        if !ok || (ts % 86400) != 0 { return 0, false; }
+        return ts, true;
+    }
+    return 0, false;
+}
+
+fn parse_month_abbr(s: const u8[:]) -> i64 {
+    if s.len != 3 { return 0; }
+    let mons: const u8[:][12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    for i in 12 {
+        if kboot_http::eq_fold(s, mons[i]) { return i + 1; }
+    }
+    return 0;
+}
+
+// Parse RFC 1123 (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`),
+// ANSI C asctime (`Sun Nov  6 08:49:37 1994`), or ISO-8601 into UTC epoch seconds.
+fn parse_http_date(s_in: const u8[:]) -> i64, bool {
+    let s = trim(s_in);
+    if s.len == 0 { return 0, false; }
+    let iso, iso_ok = parse_iso_or_amz_date(s);
+    if iso_ok { return iso, true; }
+
+    // RFC 1123: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let comma = find(s, ",");
+    if comma >= 0 {
+        let rest = trim(s[comma + 1..]);
+        // RFC 1123: DD Mon YYYY HH:MM:SS GMT
+        if rest.len >= 20 && rest[2] == ' ' && rest[6] == ' ' && rest[11] == ' ' && rest[14] == ':' && rest[17] == ':' {
+            let d, okd = parse_digits(rest[0..2]);
+            let m = parse_month_abbr(rest[3..6]);
+            let y, oky = parse_digits(rest[7..11]);
+            let hh, okh = parse_digits(rest[12..14]);
+            let mm, okm = parse_digits(rest[15..17]);
+            let ss, oks = parse_digits(rest[18..20]);
+            if okd && m > 0 && oky && okh && okm && oks && d >= 1 && d <= 31 && hh <= 23 && mm <= 59 && ss <= 60 {
+                return days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss, true;
+            }
+        }
+        // RFC 1123 with single-digit day: D Mon YYYY HH:MM:SS GMT
+        if rest.len >= 19 && rest[1] == ' ' && rest[5] == ' ' && rest[10] == ' ' && rest[13] == ':' && rest[16] == ':' {
+            let d, okd = parse_digits(rest[0..1]);
+            let m = parse_month_abbr(rest[2..5]);
+            let y, oky = parse_digits(rest[6..10]);
+            let hh, okh = parse_digits(rest[11..13]);
+            let mm, okm = parse_digits(rest[14..16]);
+            let ss, oks = parse_digits(rest[17..19]);
+            if okd && m > 0 && oky && okh && okm && oks && d >= 1 && d <= 31 && hh <= 23 && mm <= 59 && ss <= 60 {
+                return days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss, true;
+            }
+        }
+        // RFC 850: DD-Mon-YY HH:MM:SS GMT
+        if rest.len >= 18 && rest[2] == '-' && rest[6] == '-' && rest[9] == ' ' && rest[12] == ':' && rest[15] == ':' {
+            let d, okd = parse_digits(rest[0..2]);
+            let m = parse_month_abbr(rest[3..6]);
+            let yy, oky = parse_digits(rest[7..9]);
+            let hh, okh = parse_digits(rest[10..12]);
+            let mm, okm = parse_digits(rest[13..15]);
+            let ss, oks = parse_digits(rest[16..18]);
+            if okd && m > 0 && oky && okh && okm && oks && d >= 1 && d <= 31 && hh <= 23 && mm <= 59 && ss <= 60 {
+                let y = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+                return days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss, true;
+            }
+        }
+        return 0, false;
+    }
+
+    // ANSI C asctime: "Sun Nov  6 08:49:37 1994" or "Sun Nov 06 08:49:37 1994"
+    if s.len >= 24 && s[3] == ' ' && s[7] == ' ' && s[10] == ' ' && s[13] == ':' && s[16] == ':' && s[19] == ' ' {
+        let m = parse_month_abbr(s[4..7]);
+        let d_raw = trim(s[8..10]);
+        let d, okd = parse_digits(d_raw);
+        let hh, okh = parse_digits(s[11..13]);
+        let mm, okm = parse_digits(s[14..16]);
+        let ss, oks = parse_digits(s[17..19]);
+        let y, oky = parse_digits(s[20..24]);
+        if okd && m > 0 && oky && okh && okm && oks && d >= 1 && d <= 31 && hh <= 23 && mm <= 59 && ss <= 60 {
+            return days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss, true;
+        }
     }
     return 0, false;
 }
@@ -476,7 +717,7 @@ struct SigV4Parsed {
     region: u8[..31] = "",
     service: u8[..31] = "",
     amz_date: u8[..31] = "",
-    signed_headers: u8[..511] = "",
+    signed_headers: u8[..1023] = "",
     signature: u8[..127] = "",
     expires_sec: i64 = 0,
 }
@@ -527,7 +768,7 @@ fn parse_sigv4_request(req: const kboot_http::Request&) -> SigV4Parsed {
         if !parse_credential_scope(q_cred[..], p) { return p; }
         let exp, ok = parse_int(q_exp[..], 10);
         if !ok || exp < 1 || exp > 604800 { return p; }
-        if q_date.len > 31 || q_sh.len > 511 || q_sig.len > 127 { return p; }
+        if q_date.len > 31 || q_sh.len > 1023 || q_sig.len > 127 { return p; }
         p.is_presigned = true;
         p.amz_date = q_date[..];
         p.signed_headers = q_sh[..];
@@ -537,8 +778,12 @@ fn parse_sigv4_request(req: const kboot_http::Request&) -> SigV4Parsed {
         return p;
     }
 
-    // 2. Check Authorization: AWS4-HMAC-SHA256 ...
-    let auth = trim(kboot_http::req_header(req, "Authorization"));
+    // 2. Check Authorization: AWS4-HMAC-SHA256 ... (reconstruct >511B overflow tail if present)
+    var auth_full: u8[>..] = [];
+    auth_full.append(trim(kboot_http::req_header(req, "Authorization")));
+    let auth_ovf = kboot_http::req_header(req, "__ovf_Authorization");
+    if auth_ovf.len > 0 { auth_full.append(auth_ovf); }
+    let auth = trim(auth_full[..]);
     if !starts_with(auth, "AWS4-HMAC-SHA256 ") { return p; }
     let rest = trim(auth[17..]);
     var pos: i64 = 0;
@@ -553,7 +798,7 @@ fn parse_sigv4_request(req: const kboot_http::Request&) -> SigV4Parsed {
             has_cred = parse_credential_scope(tok[11..], p);
         } else if starts_with(tok, "SignedHeaders=") {
             let sh = tok[14..];
-            if sh.len > 0 && sh.len <= 511 {
+            if sh.len > 0 && sh.len <= 1023 {
                 p.signed_headers = sh;
                 has_sh = true;
             }

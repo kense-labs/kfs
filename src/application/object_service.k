@@ -30,21 +30,24 @@ struct CryptoConfig {
     prev_key_id: u8[..31] = "",
     kms_endpoint: u8[..255] = "",
     kms_token: u8[..127] = "",
-    kms_key_name: u8[..63] = "kfs-master",
+    kms_key_name: u8[..127] = "kfs-master",
 }
 
 struct PutObjectOpts {
     content_type: u8[..127] = "application/octet-stream",
     user_meta_json: u8[..2047] = "{}",
     content_md5_b64: u8[..63] = "",
+    checksum_algo: u8[..15] = "",
+    checksum_crc32_b64: u8[..31] = "",
     checksum_crc32c_b64: u8[..31] = "",
     checksum_sha256_b64: u8[..63] = "",
+    checksum_crc64nvme_b64: u8[..31] = "",
     if_none_match: u8[..127] = "",
     if_match: u8[..127] = "",
     sse_mode: u8[..15] = "",      // "" (default), "AES256" (SSE-S3), "SSE-C", "aws:kms"
     ssec_raw_key: u8[..32] = "",  // Transient in-memory only; NEVER persisted!
     ssec_key_md5: u8[..32] = "",
-    kms_key_id: u8[..63] = "",
+    kms_key_id: u8[..127] = "",
     compress: bool = false,
     pool_id: u8[..31] = "pool-0",
     retention_mode: u8[..15] = "",
@@ -85,6 +88,14 @@ root struct ListObjectsResult {
     common_prefixes: ListPrefixEntry[>..<] = [],
     is_truncated: bool = false,
     next_token: u8[..511] = "",
+}
+
+root struct ListVersionsResult {
+    versions: object_ctx::ObjectAggregate[>..<] = [],
+    common_prefixes: ListPrefixEntry[>..<] = [],
+    is_truncated: bool = false,
+    next_key_marker: u8[..511] = "",
+    next_version_id_marker: u8[..63] = "",
 }
 
 let OBJ_SELECT_COLS: const u8[:] = "id, bucket, obj_key, version_id, is_latest, is_delete_marker, content_id, size_bytes, stored_len, etag, sha256_hex, crc32c_hex, content_type, user_meta_json, sse_mode, sse_key_id, ssec_key_md5, erasure_k, erasure_m, shard_size, retention_mode, retain_until_sec, legal_hold, seq, version, created_at_ms, updated_at_ms";
@@ -132,7 +143,7 @@ fn read_object_row(stmt: u64, stored_len_out: i64&) -> object_ctx::ObjectAggrega
         content_type: kboot_ddd::clip(ct[..], 127),
         user_meta_json: kboot_ddd::clip(um[..], 2047),
         sse_mode: kboot_ddd::clip(sse_m[..], 15),
-        sse_key_id: kboot_ddd::clip(sse_k[..], 31),
+        sse_key_id: kboot_ddd::clip(sse_k[..], 127),
         ssec_key_md5: kboot_ddd::clip(ssec_m[..], 32),
         erasure_k: ek,
         erasure_m: em,
@@ -273,7 +284,23 @@ struct ObjectPartMeta {
     erasure_m: i64 = 0,
     shard_size: i64 = 0,
     sse_mode: u8[..15] = "NONE",
-    sse_key_id: u8[..31] = "",
+    sse_key_id: u8[..127] = "",
+}
+
+fn kms_wrap_for_cfg(crypto: const CryptoConfig&, key_name: const u8[:],
+                    dek: const u8[:], wrapped_out: u8[>..]&) -> kboot_ddd::DomainError {
+    if crypto.kms_endpoint.len > 0 {
+        return peer_rpc::kms_wrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], key_name, dek, wrapped_out);
+    }
+    return sse_cipher::local_kms_wrap_dek(crypto.master_key[..], key_name, dek, wrapped_out);
+}
+
+fn kms_unwrap_for_cfg(crypto: const CryptoConfig&, key_name: const u8[:],
+                      wrapped_dek: const u8[:], dek_out: u8[>..]&) -> kboot_ddd::DomainError {
+    if crypto.kms_endpoint.len > 0 {
+        return peer_rpc::kms_unwrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], key_name, wrapped_dek, dek_out);
+    }
+    return sse_cipher::local_kms_unwrap_dek(crypto.master_key[..], key_name, wrapped_dek, dek_out);
 }
 
 fn qry_object_parts(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
@@ -298,7 +325,7 @@ fn qry_object_parts(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8
             erasure_m: kboot_orm::sqlite_col_int(stmt, 5),
             shard_size: kboot_orm::sqlite_col_int(stmt, 6),
             sse_mode: kboot_ddd::clip(sm[..], 15),
-            sse_key_id: kboot_ddd::clip(sk[..], 31),
+            sse_key_id: kboot_ddd::clip(sk[..], 127),
         });
     }
     kboot_orm::sqlite_finalize(stmt);
@@ -417,6 +444,20 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
             return kboot_ddd::err_validation("BadDigest", "x-amz-checksum-crc32c mismatch");
         }
     }
+    if opts.checksum_crc32_b64.len > 0 {
+        var calc_c32: u8[>..] = [];
+        crypto_hash::crc32_b64(payload, calc_c32);
+        if !kboot_auth::ct_eq(trim(opts.checksum_crc32_b64[..]), calc_c32[..]) {
+            return kboot_ddd::err_validation("BadDigest", "x-amz-checksum-crc32 mismatch");
+        }
+    }
+    if opts.checksum_crc64nvme_b64.len > 0 {
+        var calc_c64: u8[>..] = [];
+        crypto_hash::crc64nvme_b64(payload, calc_c64);
+        if !kboot_auth::ct_eq(trim(opts.checksum_crc64nvme_b64[..]), calc_c64[..]) {
+            return kboot_ddd::err_validation("BadDigest", "x-amz-checksum-crc64nvme mismatch");
+        }
+    }
 
     // 2. Optional Pure-K KFSZ1 lossless compression before encryption
     let do_comp = opts.compress || crypto.default_compress;
@@ -429,9 +470,9 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
 
     // 2b. Apply Server-Side Encryption (SSE-C, SSE-KMS, or SSE-S3) before RS erasure sharding
     var eff_sse: u8[..15] = "NONE";
-    var eff_kid: u8[..31] = "";
+    var eff_kid: u8[..127] = "";
     var eff_ssec_md5: u8[..32] = "";
-    var eff_kms_key: u8[..63] = "";
+    var eff_kms_key: u8[..127] = "";
     var to_store: u8[>..] = [];
 
     if opts.sse_mode[..] == "SSE-C" {
@@ -446,18 +487,18 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
             return kboot_ddd::err_infra("rng_failed", "OS CSPRNG failed generating SSE-KMS DEK");
         }
         var wrapped: u8[>..] = [];
-        let werr = peer_rpc::kms_wrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], kname, dek[..], wrapped);
+        let werr = kms_wrap_for_cfg(crypto, kname, dek[..], wrapped);
         if kboot_ddd::is_err(werr) { return werr; }
         let eerr = sse_cipher::encrypt_sse_kms(dek[..], wrapped[..], work_plain[..], to_store);
         if kboot_ddd::is_err(eerr) { return eerr; }
         eff_sse = "aws:kms";
-        eff_kid = kboot_ddd::clip(kname, 31);
-        eff_kms_key = kboot_ddd::clip(kname, 63);
+        eff_kid = kboot_ddd::clip(kname, 127);
+        eff_kms_key = kboot_ddd::clip(kname, 127);
     } else if opts.sse_mode[..] == "AES256" || (opts.sse_mode.len == 0 && crypto.default_sse_s3 && crypto.master_key.len >= 16) {
         let eerr = sse_cipher::encrypt_sse_s3(crypto.master_key[..], crypto.key_id[..], work_plain[..], to_store);
         if kboot_ddd::is_err(eerr) { return eerr; }
         eff_sse = "AES256";
-        eff_kid = crypto.key_id;
+        eff_kid = kboot_ddd::clip(crypto.key_id[..], 127);
     } else {
         to_store.append(work_plain[..]);
     }
@@ -508,6 +549,16 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
 
     // Anchored in ObjectCASAndVersioning.tla (`IfNoneMatchAtMostOneWinner`)
     let cond_rc = object_ctx::eval_conditional_write(opts.if_none_match[..], opts.if_match[..], exists_live, cur.etag[..]);
+    if cond_rc == 501 {
+        let _ = kboot_orm::db_rollback(db);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
+        return kboot_ddd::err_validation("NotImplemented", "If-None-Match header only supports '*'");
+    }
+    if cond_rc == 404 {
+        let _ = kboot_orm::db_rollback(db);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
+        return kboot_ddd::err_not_found("NoSuchKey", key);
+    }
     if cond_rc == 412 {
         let _ = kboot_orm::db_rollback(db);
         shard_store::delete_content(target_pool, cid[..], total_sh);
@@ -587,6 +638,12 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         let sdt, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
         let _ = kboot_orm::sqlite_bind_text(sdt, 1, bucket); let _ = kboot_orm::sqlite_bind_text(sdt, 2, key);
         let _ = kboot_orm::sqlite_step(sdt); kboot_orm::sqlite_finalize(sdt);
+        let sdck, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_checksums WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+        let _ = kboot_orm::sqlite_bind_text(sdck, 1, bucket); let _ = kboot_orm::sqlite_bind_text(sdck, 2, key);
+        let _ = kboot_orm::sqlite_step(sdck); kboot_orm::sqlite_finalize(sdck);
+        let sdpc, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_obj_part_checksums WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+        let _ = kboot_orm::sqlite_bind_text(sdpc, 1, bucket); let _ = kboot_orm::sqlite_bind_text(sdpc, 2, key);
+        let _ = kboot_orm::sqlite_step(sdpc); kboot_orm::sqlite_finalize(sdpc);
     }
     if has_cur && (!has_old_null || cur.version_id[..] != "null") {
         let su, eu = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1, updated_at_ms = ? WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
@@ -747,6 +804,83 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     return kboot_ddd::ok_err();
 }
 
+// Persist & Query Object / Object-Part Checksums (`SHA256`, `CRC64NVME`, `CRC32`, `CRC32C`)
+fn cmd_save_object_checksum(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                            version_id: const u8[:], algo: const u8[:], value_b64: const u8[:]) {
+    if algo.len == 0 || value_b64.len == 0 { return; }
+    let vid: const u8[:] = if version_id.len > 0 { version_id } else { "null" };
+    let st, err = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kfs_object_checksums (bucket, obj_key, version_id, algo, value_b64) VALUES (?, ?, ?, ?, ?)");
+    if kboot_ddd::is_err(err) { return; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, vid);
+    let _ = kboot_orm::sqlite_bind_text(st, 4, algo);
+    let _ = kboot_orm::sqlite_bind_text(st, 5, value_b64);
+    let _ = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+}
+
+fn qry_get_object_checksum(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                           version_id: const u8[:], algo_out: u8[>..]&, val_out: u8[>..]&) -> bool {
+    algo_out.clear(); val_out.clear();
+    let vid: const u8[:] = if version_id.len > 0 { version_id } else { "null" };
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT algo, value_b64 FROM kfs_object_checksums WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    if kboot_ddd::is_err(err) { return false; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, vid);
+    var ok = false;
+    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        bucket_service::col_str(st, 0, algo_out);
+        bucket_service::col_str(st, 1, val_out);
+        ok = algo_out.len > 0 && val_out.len > 0;
+    }
+    kboot_orm::sqlite_finalize(st);
+    return ok;
+}
+
+fn cmd_save_obj_part_checksum(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                              version_id: const u8[:], part_number: i64,
+                              algo: const u8[:], value_b64: const u8[:]) {
+    if algo.len == 0 || value_b64.len == 0 { return; }
+    let vid: const u8[:] = if version_id.len > 0 { version_id } else { "null" };
+    let st, err = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kfs_obj_part_checksums (bucket, obj_key, version_id, part_number, algo, value_b64) VALUES (?, ?, ?, ?, ?, ?)");
+    if kboot_ddd::is_err(err) { return; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, vid);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, part_number);
+    let _ = kboot_orm::sqlite_bind_text(st, 5, algo);
+    let _ = kboot_orm::sqlite_bind_text(st, 6, value_b64);
+    let _ = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+}
+
+fn qry_get_obj_part_checksum(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                             version_id: const u8[:], part_number: i64,
+                             algo_out: u8[>..]&, val_out: u8[>..]&) -> bool {
+    algo_out.clear(); val_out.clear();
+    let vid: const u8[:] = if version_id.len > 0 { version_id } else { "null" };
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT algo, value_b64 FROM kfs_obj_part_checksums WHERE bucket = ? AND obj_key = ? AND version_id = ? AND part_number = ?");
+    if kboot_ddd::is_err(err) { return false; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, vid);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, part_number);
+    var ok = false;
+    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        bucket_service::col_str(st, 0, algo_out);
+        bucket_service::col_str(st, 1, val_out);
+        ok = algo_out.len > 0 && val_out.len > 0;
+    }
+    kboot_orm::sqlite_finalize(st);
+    return ok;
+}
+
 // ---------------------------------------------------------------------------
 // GetObject / HeadObject (RS Decode + Bitrot Detection + Inline Read-Repair + SSE Decrypt)
 // ---------------------------------------------------------------------------
@@ -761,7 +895,7 @@ fn decrypt_object_bytes(obj: const object_ctx::ObjectAggregate&, crypto: const C
     }
     if obj.sse_mode[..] == "SSE-C" {
         if ssec_raw_key.len != 32 || !kboot_auth::ct_eq(ssec_key_md5, obj.ssec_key_md5[..]) {
-            return kboot_ddd::err_forbidden("Access Denied: valid SSE-C customer encryption key required");
+            return kboot_ddd::err_validation("InvalidArgument", "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.");
         }
         return sse_cipher::decrypt_sse_c(ssec_raw_key, raw_stored, plain_out);
     }
@@ -772,7 +906,7 @@ fn decrypt_object_bytes(obj: const object_ctx::ObjectAggregate&, crypto: const C
         }
         let kname = if obj.sse_key_id.len > 0 { obj.sse_key_id[..] } else { crypto.kms_key_name[..] };
         var dek: u8[>..] = [];
-        let uerr = peer_rpc::kms_unwrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], kname, wrapped[..], dek);
+        let uerr = kms_unwrap_for_cfg(crypto, kname, wrapped[..], dek);
         if kboot_ddd::is_err(uerr) { return uerr; }
         return sse_cipher::decrypt_sse_kms(dek[..], raw_stored, plain_out);
     }
@@ -805,9 +939,9 @@ fn qry_head_object(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[
     return true, kboot_ddd::ok_err();
 }
 
-fn qry_read_one_part(pool: const shard_store::DrivePool&, crypto: const CryptoConfig&,
-                     part: const ObjectPartMeta&, plain_out: u8[>..]&,
-                     rmetrics: shard_store::ReadMetrics&) -> kboot_ddd::DomainError {
+fn qry_read_one_part_ex(pool: const shard_store::DrivePool&, crypto: const CryptoConfig&,
+                        part: const ObjectPartMeta&, ssec_raw_key: const u8[:],
+                        plain_out: u8[>..]&, rmetrics: shard_store::ReadMetrics&) -> kboot_ddd::DomainError {
     plain_out.clear();
     var raw: u8[>..] = [];
     let rerr = shard_store::get_content(
@@ -816,6 +950,23 @@ fn qry_read_one_part(pool: const shard_store::DrivePool&, crypto: const CryptoCo
         true, raw, rmetrics
     );
     if kboot_ddd::is_err(rerr) { return rerr; }
+    if part.sse_mode[..] == "SSE-C" {
+        if ssec_raw_key.len != 32 {
+            return kboot_ddd::err_validation("InvalidArgument", "SSE-C customer encryption key required");
+        }
+        return sse_cipher::decrypt_sse_c(ssec_raw_key, raw[..], plain_out);
+    }
+    if part.sse_mode[..] == "aws:kms" {
+        var wrapped: u8[>..] = [];
+        if !sse_cipher::extract_kms_wrapped_dek(raw[..], wrapped) {
+            return kboot_ddd::err_forbidden("corrupt SSE-KMS part envelope");
+        }
+        let kname = if part.sse_key_id.len > 0 { part.sse_key_id[..] } else { crypto.kms_key_name[..] };
+        var dek: u8[>..] = [];
+        let uerr = kms_unwrap_for_cfg(crypto, kname, wrapped[..], dek);
+        if kboot_ddd::is_err(uerr) { return uerr; }
+        return sse_cipher::decrypt_sse_kms(dek[..], raw[..], plain_out);
+    }
     if part.sse_mode[..] == "AES256" {
         let derr = sse_cipher::decrypt_sse_s3(crypto.master_key[..], part.sse_key_id[..], raw[..], plain_out);
         if !kboot_ddd::is_err(derr) { return derr; }
@@ -826,6 +977,12 @@ fn qry_read_one_part(pool: const shard_store::DrivePool&, crypto: const CryptoCo
     }
     plain_out.append(raw[..]);
     return kboot_ddd::ok_err();
+}
+
+fn qry_read_one_part(pool: const shard_store::DrivePool&, crypto: const CryptoConfig&,
+                     part: const ObjectPartMeta&, plain_out: u8[>..]&,
+                     rmetrics: shard_store::ReadMetrics&) -> kboot_ddd::DomainError {
+    return qry_read_one_part_ex(pool, crypto, part, "", plain_out, rmetrics);
 }
 
 @kboot_ddd::QueryHandler("GetObject")
@@ -845,6 +1002,15 @@ fn qry_get_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     if !found { return kboot_ddd::err_not_found("NoSuchKey", key); }
     if meta_out.is_delete_marker { return kboot_ddd::err_not_found("DeleteMarker", key); }
 
+    // Validate SSE-C key upfront before disk I/O (covers both single-blob AND composite multipart!)
+    if meta_out.sse_mode[..] == "SSE-C" {
+        if ssec_raw_key.len != 32 || !kboot_auth::ct_eq(ssec_key_md5, meta_out.ssec_key_md5[..]) {
+            return kboot_ddd::err_validation("InvalidArgument", "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.");
+        }
+    } else if ssec_raw_key.len > 0 {
+        return kboot_ddd::err_validation("InvalidRequest", "The object was not stored using SSE-C.");
+    }
+
     // Composite zero-concatenation multipart object fast path
     if starts_with(meta_out.content_id[..], "mp:") {
         var parts: ObjectPartMeta[>..] = [];
@@ -853,18 +1019,11 @@ fn qry_get_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         payload_out.clear();
         var pbuf: u8[>..] = [];
         for i in parts.len {
-            let rerr = qry_read_one_part(pool, crypto, parts[i], pbuf, rmetrics);
+            let rerr = qry_read_one_part_ex(pool, crypto, parts[i], ssec_raw_key, pbuf, rmetrics);
             if kboot_ddd::is_err(rerr) { return rerr; }
             payload_out.append(pbuf[..]);
         }
         return kboot_ddd::ok_err();
-    }
-
-    // Validate SSE-C key upfront before disk I/O
-    if meta_out.sse_mode[..] == "SSE-C" {
-        if ssec_raw_key.len != 32 || !kboot_auth::ct_eq(ssec_key_md5, meta_out.ssec_key_md5[..]) {
-            return kboot_ddd::err_forbidden("Access Denied: valid SSE-C customer encryption key required");
-        }
     }
 
     var obj_pool_id: u8[>..] = [];
@@ -929,11 +1088,55 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
     let now_m = kboot_ddd::now_ms();
 
     // Case 1: Versioned bucket with no explicit versionId -> insert DeleteMarker!
-    if b.versioning[..] == "Enabled" && version_id.len == 0 {
-        let su, eu = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1 WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
+    if (b.versioning[..] == "Enabled" || b.versioning[..] == "Suspended") && version_id.len == 0 {
+        var old_null_dm = object_ctx::ObjectAggregate { .. };
+        var old_null_sl: i64 = 0;
+        var has_old_null = false;
+        var old_mp_parts: ObjectPartMeta[>..] = [];
+        var old_pool_id: u8[>..] = [];
+        if b.versioning[..] == "Suspended" {
+            let fn_ok, _ = qry_get_object_meta(db, bucket, key, "null", old_null_dm, old_null_sl);
+            if fn_ok {
+                has_old_null = true;
+                if !old_null_dm.is_delete_marker {
+                    var dt1: u8[>..] = []; var dt2: u8[>..] = []; var dc = false; var dk: u8[>..] = [];
+                    qry_object_ext(db, bucket, key, "null", old_pool_id, dt1, dt2, dc, dk);
+                    if starts_with(old_null_dm.content_id[..], "mp:") {
+                        let _ = qry_object_parts(db, bucket, key, "null", old_mp_parts);
+                    }
+                    let sbq, _ = kboot_orm::db_prepare(db,
+                        "UPDATE kfs_buckets SET used_bytes = MAX(0, used_bytes - ?), object_count = MAX(0, object_count - 1), version = version + 1, updated_at_ms = ? WHERE name = ?");
+                    let _ = kboot_orm::sqlite_bind_int(sbq, 1, old_null_dm.size_bytes);
+                    let _ = kboot_orm::sqlite_bind_int(sbq, 2, now_m);
+                    let _ = kboot_orm::sqlite_bind_text(sbq, 3, bucket);
+                    let _ = kboot_orm::sqlite_step(sbq);
+                    kboot_orm::sqlite_finalize(sbq);
+                }
+                let srm, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_objects WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srm, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srm, 2, key);
+                let _ = kboot_orm::sqlite_step(srm); kboot_orm::sqlite_finalize(srm);
+                let srmp, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_parts WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srmp, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srmp, 2, key);
+                let _ = kboot_orm::sqlite_step(srmp); kboot_orm::sqlite_finalize(srmp);
+                let srmt, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srmt, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srmt, 2, key);
+                let _ = kboot_orm::sqlite_step(srmt); kboot_orm::sqlite_finalize(srmt);
+                let srme, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_ext WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srme, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srme, 2, key);
+                let _ = kboot_orm::sqlite_step(srme); kboot_orm::sqlite_finalize(srme);
+                let srmck, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_checksums WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srmck, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srmck, 2, key);
+                let _ = kboot_orm::sqlite_step(srmck); kboot_orm::sqlite_finalize(srmck);
+                let srmpc, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_obj_part_checksums WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+                let _ = kboot_orm::sqlite_bind_text(srmpc, 1, bucket); let _ = kboot_orm::sqlite_bind_text(srmpc, 2, key);
+                let _ = kboot_orm::sqlite_step(srmpc); kboot_orm::sqlite_finalize(srmpc);
+            }
+        }
+        let su, eu = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1, updated_at_ms = ? WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
         if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); return eu; }
-        let _ = kboot_orm::sqlite_bind_text(su, 1, bucket);
-        let _ = kboot_orm::sqlite_bind_text(su, 2, key);
+        let _ = kboot_orm::sqlite_bind_int(su, 1, now_m);
+        let _ = kboot_orm::sqlite_bind_text(su, 2, bucket);
+        let _ = kboot_orm::sqlite_bind_text(su, 3, key);
         let _ = kboot_orm::sqlite_step(su);
         kboot_orm::sqlite_finalize(su);
 
@@ -941,7 +1144,7 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
         if kboot_ddd::is_err(seq_err) { let _ = kboot_orm::db_rollback(db); return seq_err; }
 
         var dm_vid: u8[>..] = [];
-        kboot_ddd::uuid_v4(dm_vid);
+        if b.versioning[..] == "Enabled" { kboot_ddd::uuid_v4(dm_vid); } else { dm_vid.append("null"); }
         let meta = kboot_ddd::aggregate_create("dm");
 
         let si, ei = kboot_orm::db_prepare(db,
@@ -964,6 +1167,20 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
         let _ = kboot_ddd::uow_mark_dirty(uow);
         let ec = bucket_service::commit_uow(db, uow, events);
         if kboot_ddd::is_err(ec) { return ec; }
+        if has_old_null && !old_null_dm.is_delete_marker {
+            if old_mp_parts.len > 0 {
+                for pi in old_mp_parts.len {
+                    let p = old_mp_parts[pi];
+                    if p.content_id.len > 0 && content_id_refcount(db, p.content_id[..]) == 0 {
+                        shard_store::delete_content(pool, p.content_id[..], p.erasure_k + p.erasure_m);
+                    }
+                }
+            } else if old_null_dm.content_id.len > 0 && content_id_refcount(db, old_null_dm.content_id[..]) == 0 {
+                var op = shard_store::DrivePool { .. };
+                let _ = load_pool_by_id(db, pool, old_pool_id[..], op);
+                shard_store::delete_content(op, old_null_dm.content_id[..], old_null_dm.erasure_k + old_null_dm.erasure_m);
+            }
+        }
         res_out = DeleteObjectResult { deleted: true, delete_marker: true, version_id: kboot_ddd::clip(dm_vid[..], 63) };
         return kboot_ddd::ok_err();
     }
@@ -1022,6 +1239,20 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
     let _ = kboot_orm::sqlite_bind_text(sdt, 3, target.version_id[..]);
     let _ = kboot_orm::sqlite_step(sdt);
     kboot_orm::sqlite_finalize(sdt);
+
+    let sdck2, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_checksums WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    let _ = kboot_orm::sqlite_bind_text(sdck2, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(sdck2, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(sdck2, 3, target.version_id[..]);
+    let _ = kboot_orm::sqlite_step(sdck2);
+    kboot_orm::sqlite_finalize(sdck2);
+
+    let sdpc2, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_obj_part_checksums WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    let _ = kboot_orm::sqlite_bind_text(sdpc2, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(sdpc2, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(sdpc2, 3, target.version_id[..]);
+    let _ = kboot_orm::sqlite_step(sdpc2);
+    kboot_orm::sqlite_finalize(sdpc2);
 
     // If we deleted the latest version, promote the next most recent version (highest seq) to is_latest = 1
     if target.is_latest {
@@ -1131,7 +1362,15 @@ fn cmd_delete_objects_bulk(db: const kboot_orm::Db&, pool: const shard_store::Dr
         var dres = DeleteObjectResult { .. };
         let derr = cmd_delete_object(db, pool, bucket, it.key[..], it.version_id[..], bypass_governance, caller_can_bypass, corr, dres);
         if kboot_ddd::is_err(derr) {
-            if derr.code.len > 0 { resp.err_code = derr.code[..]; } else { resp.err_code = "AccessDenied"; }
+            if kboot_ddd::error_http_status(derr) == 403 || derr.code[..] == "forbidden" {
+                resp.err_code = "AccessDenied";
+            } else if derr.code.len > 0 && derr.code[..] != "validation_failed" {
+                resp.err_code = derr.code[..];
+            } else if derr.field.len > 0 {
+                resp.err_code = derr.field[..];
+            } else {
+                resp.err_code = "InternalError";
+            }
             resp.err_msg = derr.message;
         } else {
             resp.ok = true;
@@ -1157,7 +1396,14 @@ fn qry_list_objects(db: const kboot_orm::Db&, bucket: const u8[:],
     if kboot_ddd::is_err(berr) { return berr; }
     if !bfound { return kboot_ddd::err_not_found("NoSuchBucket", bucket); }
 
-    let max_keys = if max_keys_in <= 0 { 1000 } else if max_keys_in > 1000 { 1000 } else { max_keys_in };
+    if max_keys_in < 0 {
+        return kboot_ddd::err_validation("InvalidArgument", "Argument max-keys must be an integer between 0 and 2147483647");
+    }
+    if max_keys_in == 0 {
+        out.is_truncated = false;
+        return kboot_ddd::ok_err();
+    }
+    let max_keys = if max_keys_in > 1000 { 1000 } else { max_keys_in };
     var sql: u8[>..] = [];
     format(sql, "SELECT ", OBJ_SELECT_COLS, " FROM kfs_objects WHERE bucket = ? AND is_latest = 1 AND is_delete_marker = 0 ORDER BY obj_key ASC");
     let stmt, perr = kboot_orm::db_prepare(db, sql[..]);
@@ -1207,29 +1453,92 @@ fn qry_list_objects(db: const kboot_orm::Db&, bucket: const u8[:],
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListObjectVersions")
-fn qry_list_object_versions(db: const kboot_orm::Db&, bucket: const u8[:],
-                            prefix: const u8[:], max_keys_in: i64,
-                            out: object_ctx::ObjectAggregate[>..]&) -> kboot_ddd::DomainError {
+@kboot_ddd::QueryHandler("ListObjectVersionsEx")
+fn qry_list_object_versions_ex(db: const kboot_orm::Db&, bucket: const u8[:],
+                               prefix: const u8[:], delimiter: const u8[:],
+                               key_marker: const u8[:], vid_marker: const u8[:],
+                               max_keys_in: i64, out: ListVersionsResult&) -> kboot_ddd::DomainError {
     var b = bucket_ctx::BucketAggregate { .. };
     let bfound, berr = bucket_service::qry_get_bucket(db, bucket, b);
     if kboot_ddd::is_err(berr) { return berr; }
     if !bfound { return kboot_ddd::err_not_found("NoSuchBucket", bucket); }
-
-    let max_keys = if max_keys_in <= 0 { 1000 } else if max_keys_in > 1000 { 1000 } else { max_keys_in };
+    if max_keys_in < 0 {
+        return kboot_ddd::err_validation("InvalidArgument", "Argument max-keys must be >= 0");
+    }
+    if max_keys_in == 0 {
+        out.is_truncated = false;
+        return kboot_ddd::ok_err();
+    }
+    let max_keys = if max_keys_in > 1000 { 1000 } else { max_keys_in };
     var sql: u8[>..] = [];
-    format(sql, "SELECT ", OBJ_SELECT_COLS, " FROM kfs_objects WHERE bucket = ? ORDER BY obj_key ASC, seq DESC");
+    format(sql, "SELECT ", OBJ_SELECT_COLS, " FROM kfs_objects WHERE bucket = ? ORDER BY obj_key ASC, seq DESC, rowid DESC");
     let stmt, perr = kboot_orm::db_prepare(db, sql[..]);
     if kboot_ddd::is_err(perr) { return perr; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
+
+    var passed_marker = key_marker.len == 0;
+    var emitted: i64 = 0;
+    var last_cp: u8[..511] = "";
     while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
         var sl: i64 = 0;
         let obj = read_object_row(stmt, sl);
-        if prefix.len > 0 && !starts_with(obj.key[..], prefix) { continue; }
-        if out.len >= max_keys { break; }
-        out.push(obj);
+        let k = obj.key[..];
+        if prefix.len > 0 && !starts_with(k, prefix) { continue; }
+
+        if !passed_marker {
+            let cmp = crypto_hash::lex_cmp(k, key_marker);
+            if cmp < 0 { continue; }
+            if cmp == 0 {
+                if vid_marker.len == 0 { continue; }
+                if obj.version_id[..] == vid_marker {
+                    passed_marker = true;
+                }
+                continue;
+            }
+            if delimiter.len > 0 && ends_with(key_marker, delimiter) && starts_with(k, key_marker) { continue; }
+            passed_marker = true;
+        }
+
+        if delimiter.len > 0 {
+            let rest = k[prefix.len..];
+            let dpos = find(rest, delimiter);
+            if dpos >= 0 {
+                let cp_end = prefix.len + dpos + delimiter.len;
+                let cp = kboot_ddd::clip(k[..cp_end], 511);
+                if cp[..] == last_cp[..] { continue; }
+                if emitted >= max_keys {
+                    out.is_truncated = true;
+                    break;
+                }
+                last_cp = cp;
+                out.common_prefixes.push(ListPrefixEntry { prefix: cp });
+                out.next_key_marker = cp;
+                out.next_version_id_marker = "";
+                emitted += 1;
+                continue;
+            }
+        }
+        if emitted >= max_keys {
+            out.is_truncated = true;
+            break;
+        }
+        out.versions.push(obj);
+        out.next_key_marker = obj.key;
+        out.next_version_id_marker = obj.version_id;
+        emitted += 1;
     }
     kboot_orm::sqlite_finalize(stmt);
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandler("ListObjectVersions")
+fn qry_list_object_versions(db: const kboot_orm::Db&, bucket: const u8[:],
+                            prefix: const u8[:], max_keys_in: i64,
+                            out: object_ctx::ObjectAggregate[>..]&) -> kboot_ddd::DomainError {
+    var res = ListVersionsResult { .. };
+    let err = qry_list_object_versions_ex(db, bucket, prefix, "", "", "", max_keys_in, res);
+    if kboot_ddd::is_err(err) { return err; }
+    for i in res.versions.len { out.push(res.versions[i]); }
     return kboot_ddd::ok_err();
 }
 
@@ -1255,18 +1564,44 @@ fn qry_get_object_tags(db: const kboot_orm::Db&, bucket: const u8[:], key: const
     while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
         var k: u8[>..] = []; bucket_service::col_str(stmt, 0, k);
         var v: u8[>..] = []; bucket_service::col_str(stmt, 1, v);
-        out.push(bucket_service::TagKV { key: kboot_ddd::clip(k[..], 127), value: kboot_ddd::clip(v[..], 255) });
+        out.push(bucket_service::TagKV { key: kboot_ddd::clip(k[..], 129), value: kboot_ddd::clip(v[..], 257) });
     }
     kboot_orm::sqlite_finalize(stmt);
     return kboot_ddd::ok_err();
 }
 
+@kboot_ddd::QueryHandler("CountObjectTags")
+fn qry_count_object_tags(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                         version_id: const u8[:]) -> i64 {
+    let vid: const u8[:] = if version_id.len > 0 { version_id } else { "null" };
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT COUNT(*) FROM kfs_object_tags WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    if kboot_ddd::is_err(err) { return 0; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 3, vid);
+    var cnt: i64 = 0;
+    if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        cnt = kboot_orm::sqlite_col_int(stmt, 0);
+    }
+    kboot_orm::sqlite_finalize(stmt);
+    return cnt;
+}
+
 @kboot_ddd::CommandHandler("PutObjectTags")
 fn cmd_put_object_tags(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
                        version_id: const u8[:], tags: const bucket_service::TagKV[:]) -> kboot_ddd::DomainError {
+    if tags.len > 10 {
+        return kboot_ddd::err_validation("InvalidTag", "Object tags cannot be greater than 10");
+    }
     for i in tags.len {
         if !bucket_ctx::tag_kv_valid(tags[i].key[..], tags[i].value[..]) {
             return kboot_ddd::err_validation("InvalidTag", "invalid object tag key or value");
+        }
+        for j in (i + 1)..tags.len {
+            if tags[i].key[..] == tags[j].key[..] {
+                return kboot_ddd::err_validation("InvalidTag", "Cannot provide multiple Tags with the same key");
+            }
         }
     }
     let eb = kboot_orm::db_begin(db);

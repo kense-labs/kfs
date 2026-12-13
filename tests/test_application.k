@@ -167,11 +167,14 @@ fn test_worm_versioning_multipart_lifecycle_and_heal() {
     assert(!kboot_ddd::is_err(object_service::qry_get_object(db, pool, crypto, "vault", "big.bin", "", "", "", gm, gd, rm)));
     assert(gd[..] == "PART_ONE_DATA_PART_TWO_DATA!");
 
-    // 3. Corrupt 2 shards of `big.bin` and run full cluster `cmd_heal_all`!
+    // 3. Corrupt 2 shards of `big.bin`'s first composite part and run full cluster `cmd_heal_all`!
+    var bparts: object_service::ObjectPartMeta[>..] = [];
+    assert(!kboot_ddd::is_err(object_service::qry_object_parts(db, "vault", "big.bin", completed.version_id[..], bparts)));
+    assert(bparts.len == 2);
     var d0: u8[>..] = []; var f0: u8[>..] = [];
     var d2p: u8[>..] = []; var f2p: u8[>..] = [];
-    shard_store::shard_file_path(pool.drives[0].path[..], completed.content_id[..], 0, d0, f0);
-    shard_store::shard_file_path(pool.drives[2].path[..], completed.content_id[..], 2, d2p, f2p);
+    shard_store::shard_file_path(pool.drives[0].path[..], bparts[0].content_id[..], 0, d0, f0);
+    shard_store::shard_file_path(pool.drives[2].path[..], bparts[0].content_id[..], 2, d2p, f2p);
     assert(delete_file(f0[..]));
     assert(write_file(f2p[..], "corrupt-bitrot-garbage"));
 

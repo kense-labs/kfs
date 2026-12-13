@@ -262,17 +262,29 @@ fn cmd_run_lifecycle_sweep(db: const kboot_orm::Db&, pool: const shard_store::Dr
             kboot_orm::sqlite_finalize(qs);
             if batch.len == 0 { break; }
 
+            let now_sec = now_ms / 1000;
             for oi in batch.len {
                 let obj = batch[oi];
                 let cur_age_ms = now_ms - obj.created_at_ms;
                 // Noncurrent age measured from demotion time (updated_at_ms) rather than original creation!
                 let nc_age_ms = now_ms - (if obj.updated_at_ms > 0 { obj.updated_at_ms } else { obj.created_at_ms });
+                var tags_loaded = false;
+                var obj_tags: bucket_service::TagKV[>..] = [];
                 for ri in rules.len {
                     let r = rules[ri];
                     if !r.enabled { continue; }
                     if r.prefix.len > 0 && !starts_with(obj.key[..], r.prefix[..]) { continue; }
+                    if r.filter_tags_json.len > 0 {
+                        if !tags_loaded {
+                            let _ = object_service::qry_get_object_tags(db, bname, obj.key[..], obj.version_id[..], obj_tags);
+                            tags_loaded = true;
+                        }
+                        if !bucket_service::lifecycle_tags_match(r.filter_tags_json[..], obj_tags[..]) { continue; }
+                    }
 
-                    if obj.is_latest && r.expiration_days > 0 && cur_age_ms >= r.expiration_days * day_ms {
+                    let exp_by_days = r.expiration_days > 0 && cur_age_ms >= r.expiration_days * day_ms;
+                    let exp_by_date = r.expiration_date_sec > 0 && now_sec >= r.expiration_date_sec;
+                    if obj.is_latest && (exp_by_days || exp_by_date) {
                         var dres = object_service::DeleteObjectResult { .. };
                         // In versioned buckets pass "" to insert a DeleteMarker instead of resurrecting older versions!
                         let del_vid: const u8[:] = if is_ver_bkt { "" } else { obj.version_id[..] };
@@ -297,6 +309,45 @@ fn cmd_run_lifecycle_sweep(db: const kboot_orm::Db&, pool: const shard_store::Dr
                 }
             }
             if batch.len < 500 { break; }
+        }
+
+        // Remove expired object delete markers (sole remaining version for a key)
+        var has_eodm_rule = false;
+        for ri in rules.len {
+            if rules[ri].enabled && rules[ri].expired_object_delete_marker {
+                has_eodm_rule = true;
+                break;
+            }
+        }
+        if has_eodm_rule {
+            var dms: SweepRow[>..] = [];
+            let qdm, qdme = kboot_orm::db_prepare(db,
+                "SELECT o.obj_key, o.version_id FROM kfs_objects o WHERE o.bucket = ? AND o.is_latest = 1 AND o.is_delete_marker = 1 AND NOT EXISTS (SELECT 1 FROM kfs_objects o2 WHERE o2.bucket = o.bucket AND o2.obj_key = o.obj_key AND o2.id != o.id) LIMIT 500");
+            if !kboot_ddd::is_err(qdme) {
+                let _ = kboot_orm::sqlite_bind_text(qdm, 1, bname);
+                while kboot_orm::sqlite_step(qdm) == kboot_orm::SQLITE_ROW {
+                    var dk: u8[>..] = []; bucket_service::col_str(qdm, 0, dk);
+                    var dv: u8[>..] = []; bucket_service::col_str(qdm, 1, dv);
+                    dms.push(SweepRow {
+                        key: kboot_ddd::clip(dk[..], 511),
+                        version_id: kboot_ddd::clip(dv[..], 63),
+                    });
+                }
+                kboot_orm::sqlite_finalize(qdm);
+            }
+            for di in dms.len {
+                for ri in rules.len {
+                    let r = rules[ri];
+                    if !r.enabled || !r.expired_object_delete_marker { continue; }
+                    if r.prefix.len > 0 && !starts_with(dms[di].key[..], r.prefix[..]) { continue; }
+                    var dres = object_service::DeleteObjectResult { .. };
+                    let derr = object_service::cmd_delete_object(db, pool, bname, dms[di].key[..], dms[di].version_id[..], false, false, corr, dres);
+                    if !kboot_ddd::is_err(derr) && dres.deleted {
+                        summary.objects_expired += 1;
+                    }
+                    break;
+                }
+            }
         }
 
         // Abort stale incomplete multipart uploads

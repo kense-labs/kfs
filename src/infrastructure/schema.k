@@ -328,6 +328,61 @@ CREATE TABLE IF NOT EXISTS kfs_raft_log (
     op_kind TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kfs_bucket_config (
+    bucket TEXT PRIMARY KEY,
+    pab_set INTEGER NOT NULL DEFAULT 0,
+    sse_algo TEXT NOT NULL DEFAULT '',
+    kms_key_id TEXT NOT NULL DEFAULT '',
+    acl TEXT NOT NULL DEFAULT 'private',
+    logging_xml TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS kfs_object_checksums (
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    algo TEXT NOT NULL DEFAULT '',
+    value_b64 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(bucket, obj_key, version_id)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_part_checksums (
+    upload_id TEXT NOT NULL,
+    part_number INTEGER NOT NULL,
+    algo TEXT NOT NULL DEFAULT '',
+    value_b64 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(upload_id, part_number)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_obj_part_checksums (
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    part_number INTEGER NOT NULL,
+    algo TEXT NOT NULL DEFAULT '',
+    value_b64 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(bucket, obj_key, version_id, part_number)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_mpu_ext (
+    upload_id TEXT PRIMARY KEY,
+    checksum_algo TEXT NOT NULL DEFAULT '',
+    retention_mode TEXT NOT NULL DEFAULT '',
+    retain_until_sec INTEGER NOT NULL DEFAULT 0,
+    legal_hold INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS kfs_lifecycle_ext (
+    bucket TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    expiration_date_sec INTEGER NOT NULL DEFAULT 0,
+    expired_obj_delete_marker INTEGER NOT NULL DEFAULT 0,
+    use_filter INTEGER NOT NULL DEFAULT 0,
+    filter_tags_json TEXT NOT NULL DEFAULT '',
+    rule_order INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(bucket, rule_id)
+);
 """;
     return kboot_orm::db_exec(db, ddl);
 }

@@ -30,7 +30,7 @@ ANCHORS OK
 [ErasureQuorumAndHeal — base]
 checks: CommittedObjectAlwaysReadable BitrotNeverReturnedToClient HealPreservesExactData FailedWriteLeavesNoPartialVisible
 deadlock check: on
-states: 9985 generated, 2372 distinct, 0 left on queue, depth 9
+states: 9985 generated, 2372 distinct, 0 left on queue, depth 10
 actions (times enabled): Done=548 DriveFail=1496 DriveRecoverEmpty=2680 HealDegradedDrive=1656 InjectBitrot=472 PutObjectQuorum=824 ReadAndVerifyShards=2308
 VERDICT: PASS
 reason: 2372 distinct states, every action enabled, checks hold: CommittedObjectAlwaysReadable BitrotNeverReturnedToClient HealPreservesExactData FailedWriteLeavesNoPartialVisible
@@ -129,7 +129,7 @@ actions (times enabled): AbortUploadCas=258 CompleteUploadCas=258 Done=22 LoadFo
 VERDICT: PASS
 reason: 290 distinct states, every action enabled, checks hold: CompleteAndAbortMutuallyExclusive CompleteRequiresAllDeclaredParts NoOrphanStagingAfterTerminal
 [ObjectLockWORM — +1 size]
-states: 966 generated, 170 distinct, 0 left on queue, depth 8
+states: 966 generated, 170 distinct, 0 left on queue, depth 9
 actions (times enabled): AttemptDelete=80 Done=14 SetLegalHold=120 TickClock=128 UpdateRetention=620
 VERDICT: PASS
 reason: 170 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
@@ -144,7 +144,7 @@ actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=156 Done=64 Finis
 VERDICT: PASS
 reason: 170 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
 [DistributedShardAndPoolDecommission — +1 size]
-states: 5352 generated, 917 distinct, 0 left on queue, depth 11
+states: 5352 generated, 917 distinct, 0 left on queue, depth 10
 actions (times enabled): Done=1914 ExpandPool=210 MigrateObject=846 PutObjectOnPool=1212 RetirePool=323 StartDecommission=846
 VERDICT: PASS
 reason: 917 distinct states, every action enabled, checks hold: AlwaysAtLeastOneActivePool RetiredPoolHasNoObjects LiveObjectAlwaysOnValidPool MigrationNeverLosesData

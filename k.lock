@@ -1,20 +1,20 @@
 KLOCK	1
 project	kfs	.	2.5.0	98e6e5182e74ed55444d5bd6a3364ca2582da2272603e1baea27346e0cd5662d
-path	kboot	../kboot/packages/kboot	0.6.0		0f465bb23b5aa5ec3501fac343914131a6ec26fb55fef0d93f979c5c2e6b3acf	
-path	kboot_ddd	../kboot/packages/kboot-ddd	0.5.0		dadcfc59dce70184927b3c97697e24c2df8386591c99207944a263b72cb1d502	
-path	kboot_config	../kboot/packages/kboot-config	0.5.0		4b94561a8345060fe26ab3273edbaa93e73be64dd3db5bca7988a3544e8ba8ef	
-path	kboot_auth	../kboot/packages/kboot-auth	0.5.0		d2c2b5e51b62b83477584693cafaf5c2e7e386a93234f430df25d65992b1b247	
-path	kboot_http	../kboot/packages/kboot-http	0.5.0		625577c4326b29c112a6edc7312b8e5d29447fa43181af2242100e6fac224b8d	
-path	kboot_orm	../kboot/packages/kboot-orm	0.5.0		50ee136396e2d8b37d5d3085455aa89a508f3d9c6385259ef1c40b61ea9c0ad2	
-path	kboot_realtime	../kboot/packages/kboot-realtime	0.5.0		942a03c407a4c94d1bc1ad287b7380d9fb20f37456abc84942c26d4d2937a0f3	
+path	kboot	../kboot/packages/kboot	0.6.0		f74b966725e892965d3ee8585fbe8fd264a7ef5426cb287e6258bab83a2ec459	
+path	kboot_ddd	../kboot/packages/kboot-ddd	0.5.0		9117a84f0b744d8939242993c4d16de9d44378e753710cc5c2c4307aab580748	
+path	kboot_config	../kboot/packages/kboot-config	0.5.0		5f894c5cce33f35ff91b7218fd808f7e247df461a5d7a8f6fe66510bcf43a4a7	
+path	kboot_auth	../kboot/packages/kboot-auth	0.5.0		72a0fcf1bd6924db85ee0e92b27c16e7984506b8193f8b166643f80c6ced618d	
+path	kboot_http	../kboot/packages/kboot-http	0.5.0		9ab15df057763d124afc561b78605a2e6b57ab378c401b478d4e6d3fa12c4e57	
+path	kboot_orm	../kboot/packages/kboot-orm	0.5.0		4df1fd2bed6492d94ab7fd44a80fbfaae4a12a768eb3b32552b271a37e7f3863	
+path	kboot_realtime	../kboot/packages/kboot-realtime	0.5.0		b6992650c8000bae14503f80c9ed5fe48b43b958034f0ff4ade23a1c018fd8d8	
 path	cordis_cli	vendor/cordis	1.0.0		f6fa62ff4c137de8c356581123272e5c121a41a74b9e623e0f6b93f934466c07	
 path	crypto_tls	vendor/k-crypto-tls	0.1.0		8f55bb78f0b9478447bc4052c44c34f50c1c33b02edc4fe30c5ee36bbb8b73dc	
-path	kboot_validation	../kboot/packages/kboot-validation	0.5.0		2cc6742bf632f516757aa64ceee7e7ea18c58ccfaee4552a8e5b2515c4441176	
-path	kboot_queue	../kboot/packages/kboot-queue	0.5.0		41e9b75a352803716973787f5c658d6d3f5579e0333265f611f5ac1a6caf565b	
-path	kboot_workflow	../kboot/packages/kboot-workflow	0.5.0		6dd00a72cd0d75bb5868ffacb51376881c8cab4c8a82901065ca06de81829015	
-path	kboot_inertia	../kboot/packages/kboot-inertia	0.5.0		ad2751f2c21978ca584660d6a81e27e4e7141b591798c97452b420a3cc7faa3d	
-path	kboot_cli	../kboot/packages/kboot-cli	0.6.0		a13df6fd03a9eaabc3b8e71834563a0bc882a24bee74742f92e1d4340e9cd16d	
-path	kboot_mesh	../kboot/packages/kboot-mesh	0.6.0		6b1115a7e1959272dce0253f1de0fde9c8ab32e6c12fd1fc6e847ef7483a5039	
+path	kboot_validation	../kboot/packages/kboot-validation	0.5.0		e45d73374bf9616c7bd0c6d3dbeee17bb65ed22b8b64596ebe128bb575de9f08	
+path	kboot_queue	../kboot/packages/kboot-queue	0.5.0		02de8ae5ef47b19c495c2a347ce0df3edfffc2a86fb8f66a947528ac62910abb	
+path	kboot_workflow	../kboot/packages/kboot-workflow	0.5.0		5d12237091f9fdda459be8a8dbe45a3cead1b3c680624fffd03dd863eec445e9	
+path	kboot_inertia	../kboot/packages/kboot-inertia	0.5.0		66fa01528b7fc28cf827bf2b39df80806732f02d2627355e90738dc6b94e261f	
+path	kboot_cli	../kboot/packages/kboot-cli	0.6.0		b9d061fb4bbc23b25d841b13ad76a8f9044af24018eede10e27ed0a8db004d77	
+path	kboot_mesh	../kboot/packages/kboot-mesh	0.6.0		e34d05f136d2afde0a8917923337f9b8a89aaac7b69310754bbe5cbb45c8c524	
 edge	0	1	run	
 edge	0	2	run	
 edge	0	3	run	
@@ -60,4 +60,4 @@ edge	15	4	run
 edge	15	10	run	
 edge	15	5	run	
 edge	15	6	run	
-checksum	d2a078e3020f85fdae419a7dc07a499de910667daac05bcb6ed5a4fac09ccc1f
+checksum	44d2574a05b1a83c5295e8a2bdd99957812be66d1042e575df0b856c07696d24
