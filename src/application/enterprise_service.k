@@ -240,9 +240,16 @@ fn cmd_pool_decommission(db: const kboot_orm::Db&, default_pool: const shard_sto
             sum.objects_failed += 1;
             continue;
         }
+        // Wrap kfs_objects + kfs_object_ext pool pointer updates in one atomic transaction
+        if kboot_ddd::is_err(kboot_orm::db_begin(db)) {
+            shard_store::delete_content(dst_pool, new_cid[..], dst_pool.erasure.data_shards + dst_pool.erasure.parity_shards);
+            sum.objects_failed += 1;
+            continue;
+        }
         let uo, euo = kboot_orm::db_prepare(db,
             "UPDATE kfs_objects SET content_id = ?, erasure_k = ?, erasure_m = ?, shard_size = ?, updated_at_ms = ? WHERE bucket = ? AND obj_key = ? AND version_id = ?");
         if kboot_ddd::is_err(euo) {
+            let _ = kboot_orm::db_rollback(db);
             shard_store::delete_content(dst_pool, new_cid[..], dst_pool.erasure.data_shards + dst_pool.erasure.parity_shards);
             sum.objects_failed += 1;
             continue;
@@ -255,18 +262,34 @@ fn cmd_pool_decommission(db: const kboot_orm::Db&, default_pool: const shard_sto
         let _ = kboot_orm::sqlite_bind_text(uo, 6, it.bucket[..]);
         let _ = kboot_orm::sqlite_bind_text(uo, 7, it.key[..]);
         let _ = kboot_orm::sqlite_bind_text(uo, 8, it.vid[..]);
-        let _ = kboot_orm::sqlite_step(uo);
+        let rc_uo = kboot_orm::sqlite_step(uo);
         kboot_orm::sqlite_finalize(uo);
+        if rc_uo != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            shard_store::delete_content(dst_pool, new_cid[..], dst_pool.erasure.data_shards + dst_pool.erasure.parity_shards);
+            sum.objects_failed += 1;
+            continue;
+        }
 
         let ue, eue = kboot_orm::db_prepare(db,
             "INSERT INTO kfs_object_ext (bucket, obj_key, version_id, pool_id, tier_name, tier_key, compressed, kms_key_id) VALUES (?, ?, ?, ?, '', '', 0, '') ON CONFLICT(bucket, obj_key, version_id) DO UPDATE SET pool_id = excluded.pool_id");
-        if !kboot_ddd::is_err(eue) {
-            let _ = kboot_orm::sqlite_bind_text(ue, 1, it.bucket[..]);
-            let _ = kboot_orm::sqlite_bind_text(ue, 2, it.key[..]);
-            let _ = kboot_orm::sqlite_bind_text(ue, 3, it.vid[..]);
-            let _ = kboot_orm::sqlite_bind_text(ue, 4, dst_pool_id);
-            let _ = kboot_orm::sqlite_step(ue);
-            kboot_orm::sqlite_finalize(ue);
+        if kboot_ddd::is_err(eue) {
+            let _ = kboot_orm::db_rollback(db);
+            shard_store::delete_content(dst_pool, new_cid[..], dst_pool.erasure.data_shards + dst_pool.erasure.parity_shards);
+            sum.objects_failed += 1;
+            continue;
+        }
+        let _ = kboot_orm::sqlite_bind_text(ue, 1, it.bucket[..]);
+        let _ = kboot_orm::sqlite_bind_text(ue, 2, it.key[..]);
+        let _ = kboot_orm::sqlite_bind_text(ue, 3, it.vid[..]);
+        let _ = kboot_orm::sqlite_bind_text(ue, 4, dst_pool_id);
+        let rc_ue = kboot_orm::sqlite_step(ue);
+        kboot_orm::sqlite_finalize(ue);
+        if rc_ue != kboot_orm::SQLITE_DONE || kboot_ddd::is_err(kboot_orm::db_commit(db)) {
+            let _ = kboot_orm::db_rollback(db);
+            shard_store::delete_content(dst_pool, new_cid[..], dst_pool.erasure.data_shards + dst_pool.erasure.parity_shards);
+            sum.objects_failed += 1;
+            continue;
         }
 
         if object_service::content_id_refcount(db, it.cid[..]) == 0 {
@@ -469,6 +492,67 @@ fn cmd_retry_event_outbox(db: const kboot_orm::Db&, now_ms: i64) -> i64 {
             if !kboot_ddd::is_err(esr) {
                 let _ = kboot_orm::sqlite_bind_text(sr, 1, it.id[..]);
                 let _ = kboot_orm::sqlite_bind_int(sr, 2, now_ms + raft_ctx::calc_outbox_backoff_ms(next_att));
+                let _ = kboot_orm::sqlite_step(sr);
+                kboot_orm::sqlite_finalize(sr);
+            }
+        } else {
+            let sd, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_outbox_retry WHERE event_id = ?");
+            let _ = kboot_orm::sqlite_bind_text(sd, 1, it.id[..]);
+            let _ = kboot_orm::sqlite_step(sd);
+            kboot_orm::sqlite_finalize(sd);
+        }
+    }
+    return delivered_cnt;
+}
+
+// Non-blocking async outbox retry worker for task_scope (never blocks HTTP/TLS workers!)
+async fn cmd_retry_event_outbox_async(db: kboot_orm::Db, now_ms: i64) -> i64 {
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT o.id, o.webhook_url, o.payload_json, o.status, o.attempts FROM kfs_event_outbox o LEFT JOIN kfs_outbox_retry r ON o.id = r.event_id WHERE o.status = 'Pending' AND (r.next_retry_ms IS NULL OR r.next_retry_ms <= ?) ORDER BY o.created_at_ms ASC LIMIT 32");
+    if kboot_ddd::is_err(err) { return 0; }
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, now_ms);
+    var items: OutboxRetryItem[>..] = [];
+    while kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        var id: u8[>..] = []; bucket_service::col_str(stmt, 0, id);
+        var u: u8[>..] = []; bucket_service::col_str(stmt, 1, u);
+        var p: u8[>..] = []; bucket_service::col_str(stmt, 2, p);
+        var st: u8[>..] = []; bucket_service::col_str(stmt, 3, st);
+        let att = kboot_orm::sqlite_col_int(stmt, 4);
+        items.push(OutboxRetryItem {
+            id: kboot_ddd::clip(id[..], 63),
+            url: kboot_ddd::clip(u[..], 511),
+            payload: kboot_ddd::clip(p[..], 2047),
+            status: kboot_ddd::clip(st[..], 31),
+            attempts: att,
+        });
+    }
+    kboot_orm::sqlite_finalize(stmt);
+
+    var delivered_cnt: i64 = 0;
+    for i in items.len {
+        let it = items[i];
+        let http_st = await peer_rpc::deliver_webhook_json_async(it.url[..], it.payload[..]);
+        let next_att = it.attempts + 1;
+        let next_st = raft_ctx::spec_outbox_next_status(it.status[..], next_att, http_st);
+        if next_st == "Delivered" { delivered_cnt += 1; }
+
+        let su, esu = kboot_orm::db_prepare(db,
+            "UPDATE kfs_event_outbox SET status = ?, attempts = ?, last_http_status = ?, updated_at_ms = ? WHERE id = ? AND status = 'Pending'");
+        if !kboot_ddd::is_err(esu) {
+            let _ = kboot_orm::sqlite_bind_text(su, 1, next_st);
+            let _ = kboot_orm::sqlite_bind_int(su, 2, next_att);
+            let _ = kboot_orm::sqlite_bind_int(su, 3, http_st);
+            let _ = kboot_orm::sqlite_bind_int(su, 4, kboot_ddd::now_ms());
+            let _ = kboot_orm::sqlite_bind_text(su, 5, it.id[..]);
+            let _ = kboot_orm::sqlite_step(su);
+            kboot_orm::sqlite_finalize(su);
+        }
+        if next_st == "Pending" {
+            let sr, esr = kboot_orm::db_prepare(db,
+                "INSERT OR REPLACE INTO kfs_outbox_retry (event_id, next_retry_ms) VALUES (?, ?)");
+            if !kboot_ddd::is_err(esr) {
+                let _ = kboot_orm::sqlite_bind_text(sr, 1, it.id[..]);
+                let _ = kboot_orm::sqlite_bind_int(sr, 2, kboot_ddd::now_ms() + raft_ctx::calc_outbox_backoff_ms(next_att));
                 let _ = kboot_orm::sqlite_step(sr);
                 kboot_orm::sqlite_finalize(sr);
             }
@@ -700,10 +784,12 @@ fn qry_export_site_bundle(db: const kboot_orm::Db&, out: u8[>..]&) -> kboot_ddd:
         var sk: u8[>..] = []; bucket_service::col_str(su, 1, sk);
         var rl: u8[>..] = []; bucket_service::col_str(su, 2, rl);
         var pol: u8[>..] = []; bucket_service::col_str(su, 3, pol);
+        let en = kboot_orm::sqlite_col_int(su, 4) != 0;
         out.append("{\"access_key\":"); json::format_string(out, ak[..]);
         out.append(",\"secret_key\":"); json::format_string(out, sk[..]);
         out.append(",\"role\":"); json::format_string(out, rl[..]);
         out.append(",\"policy_json\":"); json::format_string(out, pol[..]);
+        out.append(",\"enabled\":"); out.append(if en { "true" } else { "false" });
         out.push('}');
         ucnt += 1;
     }
@@ -711,7 +797,7 @@ fn qry_export_site_bundle(db: const kboot_orm::Db&, out: u8[>..]&) -> kboot_ddd:
 
     out.append("],\"buckets\":[");
     let sb, eb = kboot_orm::db_prepare(db,
-        "SELECT name, region, versioning, object_lock_enabled, policy_json FROM kfs_buckets ORDER BY name");
+        "SELECT name, region, versioning, object_lock_enabled, policy_json, pab_block_public_acls, pab_ignore_public_acls, pab_block_public_policy, pab_restrict_public_buckets FROM kfs_buckets ORDER BY name");
     if kboot_ddd::is_err(eb) { return eb; }
     var bcnt: i64 = 0;
     while kboot_orm::sqlite_step(sb) == kboot_orm::SQLITE_ROW {
@@ -721,11 +807,19 @@ fn qry_export_site_bundle(db: const kboot_orm::Db&, out: u8[>..]&) -> kboot_ddd:
         var vr: u8[>..] = []; bucket_service::col_str(sb, 2, vr);
         let ol = kboot_orm::sqlite_col_int(sb, 3) != 0;
         var bp: u8[>..] = []; bucket_service::col_str(sb, 4, bp);
+        let p1 = kboot_orm::sqlite_col_int(sb, 5) != 0;
+        let p2 = kboot_orm::sqlite_col_int(sb, 6) != 0;
+        let p3 = kboot_orm::sqlite_col_int(sb, 7) != 0;
+        let p4 = kboot_orm::sqlite_col_int(sb, 8) != 0;
         out.append("{\"name\":"); json::format_string(out, nm[..]);
         out.append(",\"region\":"); json::format_string(out, rg[..]);
         out.append(",\"versioning\":"); json::format_string(out, vr[..]);
         out.append(",\"object_lock\":"); out.append(if ol { "true" } else { "false" });
         out.append(",\"policy_json\":"); json::format_string(out, bp[..]);
+        out.append(",\"pab_block_public_acls\":"); out.append(if p1 { "true" } else { "false" });
+        out.append(",\"pab_ignore_public_acls\":"); out.append(if p2 { "true" } else { "false" });
+        out.append(",\"pab_block_public_policy\":"); out.append(if p3 { "true" } else { "false" });
+        out.append(",\"pab_restrict_public_buckets\":"); out.append(if p4 { "true" } else { "false" });
         out.push('}');
         bcnt += 1;
     }
@@ -753,8 +847,17 @@ fn cmd_apply_site_bundle(db: const kboot_orm::Db&, bundle_json: const u8[:],
             let sk, ok2 = json::as_string(json::member(cur, "secret_key"));
             let rl, _ = json::as_string(json::member(cur, "role"));
             let pol, _ = json::as_string(json::member(cur, "policy_json"));
+            let en_v, has_en = json::as_bool(json::member(cur, "enabled"));
             if ok1 && ok2 {
                 if !kboot_ddd::is_err(admin_service::cmd_create_iam_user(db, ak, sk, rl, pol)) {
+                    if has_en && !en_v {
+                        let sd, esd = kboot_orm::db_prepare(db, "UPDATE kfs_iam_users SET enabled = 0 WHERE access_key = ?");
+                        if !kboot_ddd::is_err(esd) {
+                            let _ = kboot_orm::sqlite_bind_text(sd, 1, ak);
+                            let _ = kboot_orm::sqlite_step(sd);
+                            kboot_orm::sqlite_finalize(sd);
+                        }
+                    }
                     users_synced += 1;
                 }
             }
@@ -771,12 +874,24 @@ fn cmd_apply_site_bundle(db: const kboot_orm::Db&, bundle_json: const u8[:],
             let vr, _ = json::as_string(json::member(cur, "versioning"));
             let ol, _ = json::as_bool(json::member(cur, "object_lock"));
             let bp, _ = json::as_string(json::member(cur, "policy_json"));
+            let p1, _ = json::as_bool(json::member(cur, "pab_block_public_acls"));
+            let p2, _ = json::as_bool(json::member(cur, "pab_ignore_public_acls"));
+            let p3, _ = json::as_bool(json::member(cur, "pab_block_public_policy"));
+            let p4, _ = json::as_bool(json::member(cur, "pab_restrict_public_buckets"));
             if ok1 && nm.len > 0 {
                 var b = bucket_ctx::BucketAggregate { .. };
                 let _ = bucket_service::cmd_create_bucket(db, nm, if rg.len > 0 { rg } else { "us-east-1" }, "kfsadmin", ol, corr, b);
                 if vr == "Enabled" || vr == "Suspended" {
                     let _ = bucket_service::cmd_put_bucket_versioning(db, nm, vr, corr);
                 }
+                // Apply PublicAccessBlock BEFORE bucket policy so PAB-protected buckets stay private on replica!
+                let pab = bucket_ctx::PublicAccessBlock {
+                    block_public_acls: p1,
+                    ignore_public_acls: p2,
+                    block_public_policy: p3,
+                    restrict_public_buckets: p4,
+                };
+                let _ = bucket_service::cmd_put_bucket_pab(db, nm, pab);
                 if bp.len > 0 {
                     let _ = bucket_service::cmd_put_bucket_policy(db, nm, bp);
                 }
@@ -892,11 +1007,16 @@ fn cmd_transition_to_tier(db: const kboot_orm::Db&, pool: const shard_store::Dri
     let _ = kboot_orm::sqlite_bind_text(ue, 6, tkey[..]);
     let _ = kboot_orm::sqlite_bind_int(ue, 7, if is_comp { 1 } else { 0 });
     let _ = kboot_orm::sqlite_bind_text(ue, 8, kms_kid[..]);
-    let _ = kboot_orm::sqlite_step(ue);
+    let rc_ue = kboot_orm::sqlite_step(ue);
     kboot_orm::sqlite_finalize(ue);
+    if rc_ue != kboot_orm::SQLITE_DONE {
+        return kboot_ddd::err_infra("TierMetaFailed", "failed persisting remote tier metadata");
+    }
 
-    // Free local erasure shards once durably stored on remote tier
-    shard_store::delete_content(src_pool, obj.content_id[..], obj.erasure_k + obj.erasure_m);
+    // Free local erasure shards only when no other live object/part still references content_id
+    if object_service::content_id_refcount(db, obj.content_id[..]) <= 1 {
+        shard_store::delete_content(src_pool, obj.content_id[..], obj.erasure_k + obj.erasure_m);
+    }
     return kboot_ddd::ok_err();
 }
 
@@ -970,16 +1090,36 @@ fn p1363_to_der_sig(raw64: const u8[:], der_out: u8[>..]&) -> bool {
     return true;
 }
 
-// Extract P-256 JWK (x, y) either from inline "<x_b64u>.<y_b64u>" or by fetching a live JWKS URL!
-fn resolve_es256_pubkey(jwk_cfg: const u8[:], pub65_out: u8[>..]&) -> bool {
+var g_jwks_cache_url: u8[..255] = "";
+var g_jwks_cache_body: u8[..8191] = "";
+var g_jwks_cache_ms: i64 = 0;
+var g_jwks_cache_ok: bool = false;
+
+// Extract P-256 JWK (x, y) either from inline "<x_b64u>.<y_b64u>" or from a TTL-cached live JWKS URL!
+fn resolve_es256_pubkey(jwk_cfg: const u8[:], want_kid: const u8[:], pub65_out: u8[>..]&) -> bool {
     pub65_out.clear();
     if jwk_cfg.len == 0 { return false; }
     var xb: u8[..127] = "";
     var yb: u8[..127] = "";
     if starts_with(jwk_cfg, "http://") || starts_with(jwk_cfg, "https://") {
+        let now_m = kboot_ddd::now_ms();
+        let ttl: i64 = if g_jwks_cache_ok { 60000 } else { 5000 };
         var jwks_body: u8[>..] = [];
-        let st = peer_rpc::http_call("GET", jwk_cfg, "", "", 4000, jwks_body);
-        if st != 200 { return false; }
+        if g_jwks_cache_url[..] == jwk_cfg && (now_m - g_jwks_cache_ms) < ttl {
+            if !g_jwks_cache_ok { return false; }
+            jwks_body.append(g_jwks_cache_body[..]);
+        } else {
+            let st = peer_rpc::http_call("GET", jwk_cfg, "", "", 4000, jwks_body);
+            g_jwks_cache_url = kboot_ddd::clip(jwk_cfg, 255);
+            g_jwks_cache_ms = now_m;
+            if st != 200 || jwks_body.len == 0 || jwks_body.len > 8191 {
+                g_jwks_cache_ok = false;
+                g_jwks_cache_body = "";
+                return false;
+            }
+            g_jwks_cache_ok = true;
+            g_jwks_cache_body = kboot_ddd::clip(jwks_body[..], 8191);
+        }
         var nodes: json::Node[>..] = []; var jbuf: u8[>..] = [];
         let doc, jerr = json::parse(jwks_body[..], nodes, jbuf);
         if jerr.len > 0 || !doc { return false; }
@@ -988,9 +1128,11 @@ fn resolve_es256_pubkey(jwk_cfg: const u8[:], pub65_out: u8[>..]&) -> bool {
         var cur = keys.first;
         while cur {
             let crv, _ = json::as_string(json::member(cur, "crv"));
+            let kid, _ = json::as_string(json::member(cur, "kid"));
             let x, okx = json::as_string(json::member(cur, "x"));
             let y, oky = json::as_string(json::member(cur, "y"));
-            if (crv == "P-256" || crv.len == 0) && okx && oky {
+            let kid_ok = want_kid.len == 0 || kid == want_kid;
+            if (crv == "P-256" || crv.len == 0) && kid_ok && okx && oky {
                 xb = kboot_ddd::clip(x, 127);
                 yb = kboot_ddd::clip(y, 127);
                 break;
@@ -1014,15 +1156,20 @@ fn resolve_es256_pubkey(jwk_cfg: const u8[:], pub65_out: u8[>..]&) -> bool {
     return true;
 }
 
-fn extract_jwt_alg(hdr_b64: const u8[:], alg_out: u8[..15]&) {
-    alg_out = "HS256";
+fn extract_jwt_header(hdr_b64: const u8[:], alg_out: u8[..15]&, kid_out: u8[..63]&) -> bool {
+    alg_out = "";
+    kid_out = "";
     var hdr_raw: u8[>..] = [];
-    if !b64url_decode(hdr_b64, hdr_raw) { return; }
+    if !b64url_decode(hdr_b64, hdr_raw) { return false; }
     var nodes: json::Node[>..] = []; var jbuf: u8[>..] = [];
     let doc, jerr = json::parse(hdr_raw[..], nodes, jbuf);
-    if jerr.len > 0 || !doc { return; }
+    if jerr.len > 0 || !doc { return false; }
     let a, ok = json::as_string(json::member(doc, "alg"));
-    if ok && a.len > 0 { alg_out = kboot_ddd::clip(a, 15); }
+    if !ok || a.len == 0 { return false; }
+    alg_out = kboot_ddd::clip(a, 15);
+    let k, okk = json::as_string(json::member(doc, "kid"));
+    if okk && k.len > 0 { kid_out = kboot_ddd::clip(k, 63); }
+    return true;
 }
 
 // Verify OIDC JWT supporting BOTH HS256 (HMAC-SHA256) and ES256 (Pure-K ECDSA P-256 + JWKS)!
@@ -1040,8 +1187,11 @@ fn verify_oidc_jwt_any(token: const u8[:], secret: const u8[:], jwk_cfg: const u
     let payload_b64 = token[d1 + 1..d2];
     let sig_b64 = token[d2 + 1..];
 
-    var alg: u8[..15] = "HS256";
-    extract_jwt_alg(hdr_b64, alg);
+    var alg: u8[..15] = "";
+    var kid: u8[..63] = "";
+    if !extract_jwt_header(hdr_b64, alg, kid) {
+        return kboot_ddd::err_forbidden("malformed JWT header");
+    }
 
     var got_sig: u8[>..] = [];
     if !b64url_decode(sig_b64, got_sig) {
@@ -1050,7 +1200,7 @@ fn verify_oidc_jwt_any(token: const u8[:], secret: const u8[:], jwk_cfg: const u
 
     if alg[..] == "ES256" {
         var pub65: u8[>..] = [];
-        if !resolve_es256_pubkey(jwk_cfg, pub65) {
+        if !resolve_es256_pubkey(jwk_cfg, kid[..], pub65) {
             return kboot_ddd::err_forbidden("OIDC ES256 JWKS public key unavailable");
         }
         var der_sig: u8[>..] = [];
@@ -1089,6 +1239,26 @@ fn verify_oidc_jwt_any(token: const u8[:], secret: const u8[:], jwk_cfg: const u
     if !has_exp || now_sec > exp {
         return kboot_ddd::err_forbidden("OIDC WebIdentityToken has expired");
     }
+    let nbf, has_nbf = json::as_i64(json::member(doc, "nbf"));
+    if has_nbf && now_sec < nbf {
+        return kboot_ddd::err_forbidden("OIDC WebIdentityToken not yet valid");
+    }
+    var exp_iss: u8[>..] = [];
+    let _ = env("KFS_OIDC_ISS", exp_iss);
+    if exp_iss.len > 0 {
+        let iss, has_iss = json::as_string(json::member(doc, "iss"));
+        if !has_iss || iss != exp_iss[..] {
+            return kboot_ddd::err_forbidden("OIDC token issuer mismatch");
+        }
+    }
+    var exp_aud: u8[>..] = [];
+    let _ = env("KFS_OIDC_AUD", exp_aud);
+    if exp_aud.len > 0 {
+        let aud, has_aud = json::as_string(json::member(doc, "aud"));
+        if !has_aud || aud != exp_aud[..] {
+            return kboot_ddd::err_forbidden("OIDC token audience mismatch");
+        }
+    }
     let sub, ok_sub = json::as_string(json::member(doc, "sub"));
     if !ok_sub || sub.len == 0 {
         return kboot_ddd::err_forbidden("OIDC token missing subject claim");
@@ -1096,7 +1266,8 @@ fn verify_oidc_jwt_any(token: const u8[:], secret: const u8[:], jwk_cfg: const u
     let role, has_r = json::as_string(json::member(doc, "role"));
     let pol, has_p = json::as_string(json::member(doc, "policy_json"));
     sub_out.append(sub);
-    if has_r && role.len > 0 { role_out.append(role); } else { role_out.append("readwrite"); }
+    // Least-privilege default when OIDC token omits explicit role claim
+    if has_r && role.len > 0 { role_out.append(role); } else { role_out.append("user"); }
     if has_p { policy_out.append(pol); }
     return kboot_ddd::ok_err();
 }
@@ -1519,6 +1690,14 @@ fn cmd_put_vector(db: const kboot_orm::Db&, bucket: const u8[:], index_name: con
         return kboot_ddd::err_validation("vector", "vector dimension mismatch or invalid float");
     }
     let mj = if meta_json.len > 0 { meta_json } else { "{}" };
+    if mj.len > 511 {
+        return kboot_ddd::err_validation("metadata_json", "vector metadata_json exceeds 511 bytes");
+    }
+    var mnodes: json::Node[>..] = []; var mjbuf: u8[>..] = [];
+    let mdoc, mjerr = json::parse(mj, mnodes, mjbuf);
+    if mjerr.len > 0 || !mdoc {
+        return kboot_ddd::err_validation("metadata_json", "vector metadata_json must be valid JSON");
+    }
     let stmt, err = kboot_orm::db_prepare(db,
         "INSERT OR REPLACE INTO kfs_vectors (bucket, index_name, vec_key, vec_csv, metadata_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)");
     if kboot_ddd::is_err(err) { return err; }

@@ -198,6 +198,7 @@ struct ObjectAggregate {
     is_delete_marker: bool = false,
     content_id: u8[..63] = "",
     size_bytes: i64 = 0,
+    stored_len: i64 = 0,
     etag: u8[..63] = "",
     sha256_hex: u8[..64] = "",
     crc32c_hex: u8[..15] = "",

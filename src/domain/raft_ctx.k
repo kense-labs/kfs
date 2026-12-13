@@ -65,6 +65,7 @@ fn spec_raft_append_entries_ok(cur_term: i64, req_term: i64,
                                prev_idx: i64, prev_term: i64,
                                local_last_idx: i64, local_term_at_prev: i64) -> bool {
     if req_term < cur_term { return false; }
+    if prev_idx < 0 { return false; }
     if prev_idx == 0 { return true; }
     if prev_idx > local_last_idx { return false; }
     return local_term_at_prev == prev_term;

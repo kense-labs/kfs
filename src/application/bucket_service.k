@@ -19,6 +19,15 @@ fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
     kboot_orm::stmt_text(stmt, col, out);
 }
 
+// Rollback-safe SQLite commit helper (prevents wedging the shared DB connection on COMMIT error)
+fn db_commit_or_rollback(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) {
+        let _ = kboot_orm::db_rollback(db);
+    }
+    return ec;
+}
+
 // Shared transactional commit helper (SQLite WAL + KBoot Outbox)
 fn commit_uow(db: const kboot_orm::Db&, uow: kboot_ddd::UnitOfWork&,
               events: kboot_ddd::EventCollector&) -> kboot_ddd::DomainError {
@@ -208,12 +217,28 @@ fn cmd_delete_bucket(db: const kboot_orm::Db&, name: const u8[:],
     let _ = kboot_orm::sqlite_bind_text(sd1, 1, name); let _ = kboot_orm::sqlite_step(sd1); kboot_orm::sqlite_finalize(sd1);
     let sd2, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_lifecycle_rules WHERE bucket = ?");
     let _ = kboot_orm::sqlite_bind_text(sd2, 1, name); let _ = kboot_orm::sqlite_step(sd2); kboot_orm::sqlite_finalize(sd2);
+    let sd_n, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_notifications WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_n, 1, name); let _ = kboot_orm::sqlite_step(sd_n); kboot_orm::sqlite_finalize(sd_n);
+    let sd_r, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_rules WHERE src_bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_r, 1, name); let _ = kboot_orm::sqlite_step(sd_r); kboot_orm::sqlite_finalize(sd_r);
+    let sd_rl, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_replication_ledger WHERE src_bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_rl, 1, name); let _ = kboot_orm::sqlite_step(sd_rl); kboot_orm::sqlite_finalize(sd_rl);
+    let sd_e, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_ext WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_e, 1, name); let _ = kboot_orm::sqlite_step(sd_e); kboot_orm::sqlite_finalize(sd_e);
+    let sd_ot, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ?");
+    let _ = kboot_orm::sqlite_bind_text(sd_ot, 1, name); let _ = kboot_orm::sqlite_step(sd_ot); kboot_orm::sqlite_finalize(sd_ot);
+    let sd_mp, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_multipart_uploads WHERE bucket = ? AND status != 'Active'");
+    let _ = kboot_orm::sqlite_bind_text(sd_mp, 1, name); let _ = kboot_orm::sqlite_step(sd_mp); kboot_orm::sqlite_finalize(sd_mp);
     let sd3, ed3 = kboot_orm::db_prepare(db, "DELETE FROM kfs_buckets WHERE name = ? AND version = ?");
     if kboot_ddd::is_err(ed3) { let _ = kboot_orm::db_rollback(db); return ed3; }
     let _ = kboot_orm::sqlite_bind_text(sd3, 1, name);
     let _ = kboot_orm::sqlite_bind_int(sd3, 2, b.meta.version);
     let _ = kboot_orm::sqlite_step(sd3);
     kboot_orm::sqlite_finalize(sd3);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_concurrency("concurrent bucket modification during delete");
+    }
 
     var events = kboot_ddd::EventCollector { .. };
     var pl: u8[>..] = [];
@@ -282,7 +307,11 @@ fn cmd_put_bucket_object_lock(db: const kboot_orm::Db&, name: const u8[:],
     let _ = kboot_orm::sqlite_bind_int(stmt, 6, old_ver);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
-    return kboot_orm::db_commit(db);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_concurrency("concurrent bucket object lock update conflict");
+    }
+    return db_commit_or_rollback(db);
 }
 
 @kboot_ddd::CommandHandler("PutBucketQuota")
@@ -312,6 +341,10 @@ fn cmd_put_bucket_quota(db: const kboot_orm::Db&, name: const u8[:], hard_quota_
     let _ = kboot_orm::sqlite_bind_int(stmt, 5, old_ver);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_concurrency("concurrent bucket quota update conflict");
+    }
     let _ = kboot_ddd::uow_mark_dirty(uow);
     return commit_uow(db, uow, events);
 }
@@ -336,7 +369,7 @@ fn cmd_put_bucket_policy(db: const kboot_orm::Db&, name: const u8[:], policy_jso
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, name);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
-    return kboot_orm::db_commit(db);
+    return db_commit_or_rollback(db);
 }
 
 @kboot_ddd::CommandHandler("PutBucketPublicAccessBlock")
@@ -360,7 +393,7 @@ fn cmd_put_bucket_pab(db: const kboot_orm::Db&, name: const u8[:],
     let _ = kboot_orm::sqlite_bind_text(stmt, 6, name);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
-    return kboot_orm::db_commit(db);
+    return db_commit_or_rollback(db);
 }
 
 @kboot_ddd::CommandHandler("PutBucketCors")
@@ -379,7 +412,7 @@ fn cmd_put_bucket_cors(db: const kboot_orm::Db&, name: const u8[:], cors_json: c
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, name);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
-    return kboot_orm::db_commit(db);
+    return db_commit_or_rollback(db);
 }
 
 @kboot_ddd::QueryHandler("GetBucketTags")
@@ -424,7 +457,7 @@ fn cmd_put_bucket_tags(db: const kboot_orm::Db&, bucket: const u8[:], tags: cons
         let _ = kboot_orm::sqlite_step(sins);
         kboot_orm::sqlite_finalize(sins);
     }
-    return kboot_orm::db_commit(db);
+    return db_commit_or_rollback(db);
 }
 
 @kboot_ddd::QueryHandler("ListLifecycleRules")
@@ -487,5 +520,5 @@ fn cmd_put_lifecycle_rules(db: const kboot_orm::Db&, bucket: const u8[:],
         let _ = kboot_orm::sqlite_step(sins);
         kboot_orm::sqlite_finalize(sins);
     }
-    return kboot_orm::db_commit(db);
+    return db_commit_or_rollback(db);
 }

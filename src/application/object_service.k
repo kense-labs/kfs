@@ -192,6 +192,30 @@ fn qry_object_ext(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:
     kboot_orm::sqlite_finalize(stmt);
 }
 
+fn is_pool_writable(db: const kboot_orm::Db&, pool_id: const u8[:]) -> bool {
+    if pool_id.len == 0 || pool_id == "pool-0" {
+        let stmt, err = kboot_orm::db_prepare(db, "SELECT status FROM kfs_pools WHERE pool_id = 'pool-0'");
+        if kboot_ddd::is_err(err) { return true; }
+        var ok = true;
+        if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+            var st: u8[>..] = []; bucket_service::col_str(stmt, 0, st);
+            if st[..] != "Active" { ok = false; }
+        }
+        kboot_orm::sqlite_finalize(stmt);
+        return ok;
+    }
+    let stmt, err = kboot_orm::db_prepare(db, "SELECT status FROM kfs_pools WHERE pool_id = ?");
+    if kboot_ddd::is_err(err) { return false; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, pool_id);
+    var ok = false;
+    if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        var st: u8[>..] = []; bucket_service::col_str(stmt, 0, st);
+        ok = st[..] == "Active";
+    }
+    kboot_orm::sqlite_finalize(stmt);
+    return ok;
+}
+
 fn load_pool_by_id(db: const kboot_orm::Db&, default_pool: const shard_store::DrivePool&,
                    pool_id: const u8[:], out: shard_store::DrivePool&) -> bool {
     if pool_id.len == 0 || pool_id == "pool-0" {
@@ -281,11 +305,57 @@ fn qry_object_parts(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8
     return kboot_ddd::ok_err();
 }
 
-// Check if any remaining row in kfs_objects OR kfs_object_parts still references `content_id`.
+// Active streaming-reader pin table so concurrent Delete/Overwrite GC never deletes parts mid-stream!
+struct PinnedCid {
+    cid: u8[..63] = "",
+    refs: i64 = 0,
+}
+var g_pinned_cids: PinnedCid[256] = [PinnedCid { .. }; 256];
+
+fn pin_content_id(cid: const u8[:]) {
+    if cid.len == 0 { return; }
+    var empty: i64 = -1;
+    for i in 256 {
+        if g_pinned_cids[i].refs > 0 && g_pinned_cids[i].cid[..] == cid {
+            g_pinned_cids[i].refs += 1;
+            return;
+        }
+        if empty < 0 && g_pinned_cids[i].refs == 0 { empty = i; }
+    }
+    if empty >= 0 {
+        g_pinned_cids[empty] = PinnedCid { cid: kboot_ddd::clip(cid, 63), refs: 1 };
+    }
+}
+
+fn unpin_content_id(cid: const u8[:]) {
+    if cid.len == 0 { return; }
+    for i in 256 {
+        if g_pinned_cids[i].refs > 0 && g_pinned_cids[i].cid[..] == cid {
+            g_pinned_cids[i].refs -= 1;
+            if g_pinned_cids[i].refs <= 0 {
+                g_pinned_cids[i].refs = 0;
+                g_pinned_cids[i].cid = "";
+            }
+            return;
+        }
+    }
+}
+
+fn pinned_content_refs(cid: const u8[:]) -> i64 {
+    if cid.len == 0 { return 0; }
+    for i in 256 {
+        if g_pinned_cids[i].refs > 0 && g_pinned_cids[i].cid[..] == cid {
+            return g_pinned_cids[i].refs;
+        }
+    }
+    return 0;
+}
+
+// Check if any remaining row in kfs_objects, kfs_object_parts, OR active streaming reader references `content_id`.
 // Anchored in StreamingMultipartAndRangeRead.tla (`PartGCRespectsActiveRefs`).
 fn content_id_refcount(db: const kboot_orm::Db&, content_id: const u8[:]) -> i64 {
     if content_id.len == 0 { return 0; }
-    var cnt: i64 = 0;
+    var cnt: i64 = pinned_content_refs(content_id);
     let stmt, err = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kfs_objects WHERE content_id = ?");
     if kboot_ddd::is_err(err) { return 1; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, content_id);
@@ -372,7 +442,9 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     } else if opts.sse_mode[..] == "aws:kms" {
         let kname = if opts.kms_key_id.len > 0 { opts.kms_key_id[..] } else { crypto.kms_key_name[..] };
         var dek: u8[32] = [0; 32];
-        sse_cipher::generate_dek(dek);
+        if !sse_cipher::generate_dek(dek) {
+            return kboot_ddd::err_infra("rng_failed", "OS CSPRNG failed generating SSE-KMS DEK");
+        }
         var wrapped: u8[>..] = [];
         let werr = peer_rpc::kms_wrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], kname, dek[..], wrapped);
         if kboot_ddd::is_err(werr) { return werr; }
@@ -390,8 +462,11 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         to_store.append(work_plain[..]);
     }
 
-    // Resolve target storage pool (default pool-0 or explicitly routed pool)
+    // Resolve target storage pool (default pool-0 or explicitly routed pool) and reject non-Active pools!
     var eff_pool_id: u8[..31] = if opts.pool_id.len > 0 { opts.pool_id } else { "pool-0" };
+    if !is_pool_writable(db, eff_pool_id[..]) {
+        return kboot_ddd::err_conflict("PoolNotActive", "target storage pool is draining or retired");
+    }
     var target_pool = shard_store::DrivePool { .. };
     let _ = load_pool_by_id(db, pool, eff_pool_id[..], target_pool);
 
@@ -407,7 +482,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let _ = kboot_ddd::uow_begin(uow);
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) {
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return eb;
     }
 
@@ -415,7 +490,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let bfound, berr = bucket_service::qry_get_bucket(db, bucket, b);
     if kboot_ddd::is_err(berr) || !bfound {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         if kboot_ddd::is_err(berr) { return berr; }
         return kboot_ddd::err_not_found("NoSuchBucket", bucket);
     }
@@ -426,7 +501,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let has_cur, cerr = qry_get_object_meta(db, bucket, key, "", cur, cur_stored_len);
     if kboot_ddd::is_err(cerr) {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return cerr;
     }
     let exists_live = has_cur && !cur.is_delete_marker;
@@ -435,7 +510,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let cond_rc = object_ctx::eval_conditional_write(opts.if_none_match[..], opts.if_match[..], exists_live, cur.etag[..]);
     if cond_rc == 412 {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return kboot_ddd::err_conflict("PreconditionFailed", "At least one of the preconditions you specified did not hold");
     }
 
@@ -449,7 +524,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     var eff_lhold: bool = opts.legal_hold;
     if (eff_rmode.len > 0 || eff_lhold) && !b.object_lock_enabled {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return kboot_ddd::err_validation("InvalidRequest", "Bucket is missing ObjectLockConfiguration");
     }
     if b.object_lock_enabled && eff_rmode.len == 0 && b.default_retention_mode.len > 0 && b.default_retention_days > 0 {
@@ -457,48 +532,76 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         eff_runtil = kboot_ddd::now_sec() + b.default_retention_days * 86400;
     }
 
-    // Calculate authoritative quota delta & enforce hard quota (anchored in BucketQuotaAndDeleteSafety.tla)
+    // When !use_versioning (Unversioned or Suspended), check if ANY existing 'null' version exists
+    // (handles Unversioned -> Enabled -> Suspended transition without SQLITE_CONSTRAINT_UNIQUE!)
+    var old_null = object_ctx::ObjectAggregate { .. };
+    var old_null_sl: i64 = 0;
+    var has_old_null = false;
+    if !use_versioning {
+        let fn_ok, fn_err = qry_get_object_meta(db, bucket, key, "null", old_null, old_null_sl);
+        if kboot_ddd::is_err(fn_err) {
+            let _ = kboot_orm::db_rollback(db);
+            shard_store::delete_content(target_pool, cid[..], total_sh);
+            return fn_err;
+        }
+        has_old_null = fn_ok;
+    }
+
+    // Calculate authoritative quota delta & capture overwritten shards/parts/pool for post-commit GC
     var old_cid_gc: u8[>..] = [];
     var old_total_sh: i64 = 0;
+    var old_pool_id: u8[>..] = [];
+    var old_mp_parts: ObjectPartMeta[>..] = [];
     var delta_bytes: i64 = payload.len;
     var delta_count: i64 = 1;
-    if !use_versioning && has_cur && cur.version_id[..] == "null" {
-        if !cur.is_delete_marker {
-            delta_bytes = payload.len - cur.size_bytes;
-            delta_count = 0;
-            old_cid_gc.append(cur.content_id[..]);
-            old_total_sh = cur.erasure_k + cur.erasure_m;
+    if has_old_null && !old_null.is_delete_marker {
+        delta_bytes = payload.len - old_null.size_bytes;
+        delta_count = 0;
+        var dummy_tn: u8[>..] = []; var dummy_tk: u8[>..] = []; var dummy_c = false; var dummy_k: u8[>..] = [];
+        qry_object_ext(db, bucket, key, "null", old_pool_id, dummy_tn, dummy_tk, dummy_c, dummy_k);
+        if starts_with(old_null.content_id[..], "mp:") {
+            let _ = qry_object_parts(db, bucket, key, "null", old_mp_parts);
+        } else {
+            old_cid_gc.append(old_null.content_id[..]);
+            old_total_sh = old_null.erasure_k + old_null.erasure_m;
         }
     }
     let qspec = bucket_ctx::spec_quota_allows(b, delta_bytes);
     if !qspec.satisfied {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return kboot_ddd::err_invariant("BucketQuotaExceeded", qspec.reason[..]);
     }
 
-    // Demote any existing latest version (anchored in ObjectCASAndVersioning.tla: `ExactlyOneCurrentVersion`)
-    if has_cur {
-        if !use_versioning && cur.version_id[..] == "null" {
-            let sd, ed = kboot_orm::db_prepare(db, "DELETE FROM kfs_objects WHERE id = ?");
-            if kboot_ddd::is_err(ed) { let _ = kboot_orm::db_rollback(db); shard_store::delete_content(pool, cid[..], total_sh); return ed; }
-            let _ = kboot_orm::sqlite_bind_text(sd, 1, cur.meta.id[..]);
-            let _ = kboot_orm::sqlite_step(sd);
-            kboot_orm::sqlite_finalize(sd);
-        } else {
-            let su, eu = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1 WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
-            if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); shard_store::delete_content(pool, cid[..], total_sh); return eu; }
-            let _ = kboot_orm::sqlite_bind_text(su, 1, bucket);
-            let _ = kboot_orm::sqlite_bind_text(su, 2, key);
-            let _ = kboot_orm::sqlite_step(su);
-            kboot_orm::sqlite_finalize(su);
-        }
+    let now_m = kboot_ddd::now_ms();
+    // Clean up any existing 'null' version when !use_versioning AND demote any remaining is_latest = 1 row
+    if has_old_null {
+        let sd, ed = kboot_orm::db_prepare(db, "DELETE FROM kfs_objects WHERE id = ?");
+        if kboot_ddd::is_err(ed) { let _ = kboot_orm::db_rollback(db); shard_store::delete_content(target_pool, cid[..], total_sh); return ed; }
+        let _ = kboot_orm::sqlite_bind_text(sd, 1, old_null.meta.id[..]);
+        let _ = kboot_orm::sqlite_step(sd);
+        kboot_orm::sqlite_finalize(sd);
+        let sdp, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_parts WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+        let _ = kboot_orm::sqlite_bind_text(sdp, 1, bucket); let _ = kboot_orm::sqlite_bind_text(sdp, 2, key);
+        let _ = kboot_orm::sqlite_step(sdp); kboot_orm::sqlite_finalize(sdp);
+        let sdt, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ? AND obj_key = ? AND version_id = 'null'");
+        let _ = kboot_orm::sqlite_bind_text(sdt, 1, bucket); let _ = kboot_orm::sqlite_bind_text(sdt, 2, key);
+        let _ = kboot_orm::sqlite_step(sdt); kboot_orm::sqlite_finalize(sdt);
+    }
+    if has_cur && (!has_old_null || cur.version_id[..] != "null") {
+        let su, eu = kboot_orm::db_prepare(db, "UPDATE kfs_objects SET is_latest = 0, version = version + 1, updated_at_ms = ? WHERE bucket = ? AND obj_key = ? AND is_latest = 1");
+        if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); shard_store::delete_content(target_pool, cid[..], total_sh); return eu; }
+        let _ = kboot_orm::sqlite_bind_int(su, 1, now_m);
+        let _ = kboot_orm::sqlite_bind_text(su, 2, bucket);
+        let _ = kboot_orm::sqlite_bind_text(su, 3, key);
+        let _ = kboot_orm::sqlite_step(su);
+        kboot_orm::sqlite_finalize(su);
     }
 
     let seq, seq_err = schema::next_seq(db);
     if kboot_ddd::is_err(seq_err) {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return seq_err;
     }
 
@@ -521,7 +624,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         "INSERT INTO kfs_objects (id, bucket, obj_key, version_id, is_latest, is_delete_marker, content_id, size_bytes, stored_len, etag, sha256_hex, crc32c_hex, content_type, user_meta_json, sse_mode, sse_key_id, ssec_key_md5, erasure_k, erasure_m, shard_size, retention_mode, retain_until_sec, legal_hold, seq, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)");
     if kboot_ddd::is_err(perr) {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return perr;
     }
     let _ = kboot_orm::sqlite_bind_text(sins, 1, meta.id[..]);
@@ -575,7 +678,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         "UPDATE kfs_buckets SET used_bytes = MAX(0, used_bytes + ?), object_count = MAX(0, object_count + ?), version = version + 1, updated_at_ms = ? WHERE name = ? AND version = ?");
     if kboot_ddd::is_err(ebq) {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return ebq;
     }
     let _ = kboot_orm::sqlite_bind_int(sbq, 1, delta_bytes);
@@ -587,7 +690,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     kboot_orm::sqlite_finalize(sbq);
     if kboot_orm::sqlite_changes(db.handle) == 0 {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return kboot_ddd::err_concurrency("concurrent bucket quota update conflict");
     }
 
@@ -598,13 +701,22 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let _ = kboot_ddd::uow_mark_dirty(uow);
     let ec = bucket_service::commit_uow(db, uow, events);
     if kboot_ddd::is_err(ec) {
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return ec;
     }
 
-    // Post-commit GC of overwritten unversioned shard files (only after durable commit!)
-    if old_cid_gc.len > 0 && content_id_refcount(db, old_cid_gc[..]) == 0 {
-        shard_store::delete_content(pool, old_cid_gc[..], old_total_sh);
+    // Post-commit GC of overwritten unversioned shard files & composite parts on their actual pool!
+    if old_mp_parts.len > 0 {
+        for pi in old_mp_parts.len {
+            let p = old_mp_parts[pi];
+            if p.content_id.len > 0 && content_id_refcount(db, p.content_id[..]) == 0 {
+                shard_store::delete_content(pool, p.content_id[..], p.erasure_k + p.erasure_m);
+            }
+        }
+    } else if old_cid_gc.len > 0 && content_id_refcount(db, old_cid_gc[..]) == 0 {
+        var old_pool = shard_store::DrivePool { .. };
+        let _ = load_pool_by_id(db, pool, old_pool_id[..], old_pool);
+        shard_store::delete_content(old_pool, old_cid_gc[..], old_total_sh);
     }
 
     out = object_ctx::ObjectAggregate { .. };
@@ -616,6 +728,7 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     out.is_delete_marker = false;
     out.content_id = kboot_ddd::clip(cid[..], 63);
     out.size_bytes = payload.len;
+    out.stored_len = to_store.len;
     out.etag = kboot_ddd::clip(eff_etag[..], 63);
     out.sha256_hex = kboot_ddd::clip(sha_h[..], 64);
     out.crc32c_hex = kboot_ddd::clip(crc_h[..], 15);
@@ -874,7 +987,11 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
         return werr;
     }
 
-    // Capture composite multipart part references before deleting metadata rows
+    // Capture pool_id from kfs_object_ext & composite multipart part references before deleting metadata rows
+    var del_pool_id: u8[>..] = [];
+    var d_tn: u8[>..] = []; var d_tk: u8[>..] = []; var d_c = false; var d_k: u8[>..] = [];
+    qry_object_ext(db, bucket, key, target.version_id[..], del_pool_id, d_tn, d_tk, d_c, d_k);
+
     var mp_parts: ObjectPartMeta[>..] = [];
     if !target.is_delete_marker && starts_with(target.content_id[..], "mp:") {
         let _ = qry_object_parts(db, bucket, key, target.version_id[..], mp_parts);
@@ -891,6 +1008,13 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
     let _ = kboot_orm::sqlite_bind_text(sd, 1, target.meta.id[..]);
     let _ = kboot_orm::sqlite_step(sd);
     kboot_orm::sqlite_finalize(sd);
+
+    let sde, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_ext WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    let _ = kboot_orm::sqlite_bind_text(sde, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(sde, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(sde, 3, target.version_id[..]);
+    let _ = kboot_orm::sqlite_step(sde);
+    kboot_orm::sqlite_finalize(sde);
 
     let sdt, _ = kboot_orm::db_prepare(db, "DELETE FROM kfs_object_tags WHERE bucket = ? AND obj_key = ? AND version_id = ?");
     let _ = kboot_orm::sqlite_bind_text(sdt, 1, bucket);
@@ -931,7 +1055,7 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
     let ec = bucket_service::commit_uow(db, uow, events);
     if kboot_ddd::is_err(ec) { return ec; }
 
-    // Post-commit GC of shard files if unreferenced (both single-content and composite multipart parts!)
+    // Post-commit GC of shard files on their actual pool (only when unreferenced!)
     if !target.is_delete_marker {
         if starts_with(target.content_id[..], "mp:") {
             for pi in mp_parts.len {
@@ -941,7 +1065,9 @@ fn cmd_delete_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePoo
                 }
             }
         } else if target.content_id.len > 0 && content_id_refcount(db, target.content_id[..]) == 0 {
-            shard_store::delete_content(pool, target.content_id[..], target.erasure_k + target.erasure_m);
+            var del_pool = shard_store::DrivePool { .. };
+            let _ = load_pool_by_id(db, pool, del_pool_id[..], del_pool);
+            shard_store::delete_content(del_pool, target.content_id[..], target.erasure_k + target.erasure_m);
         }
     }
     res_out = DeleteObjectResult {
@@ -1045,7 +1171,11 @@ fn qry_list_objects(db: const kboot_orm::Db&, bucket: const u8[:],
         let obj = read_object_row(stmt, sl);
         let k = obj.key[..];
         if prefix.len > 0 && !starts_with(k, prefix) { continue; }
-        if start_after.len > 0 && crypto_hash::lex_cmp(k, start_after) <= 0 { continue; }
+        if start_after.len > 0 {
+            if crypto_hash::lex_cmp(k, start_after) <= 0 { continue; }
+            // Advance cleanly past an already-emitted CommonPrefix ending with delimiter (no infinite loop!)
+            if delimiter.len > 0 && ends_with(start_after, delimiter) && starts_with(k, start_after) { continue; }
+        }
 
         if delimiter.len > 0 {
             let rest = k[prefix.len..];
@@ -1167,7 +1297,7 @@ fn cmd_put_object_tags(db: const kboot_orm::Db&, bucket: const u8[:], key: const
         let _ = kboot_orm::sqlite_step(si);
         kboot_orm::sqlite_finalize(si);
     }
-    return kboot_orm::db_commit(db);
+    return bucket_service::db_commit_or_rollback(db);
 }
 
 @kboot_ddd::CommandHandler("PutObjectRetention")
@@ -1204,7 +1334,11 @@ fn cmd_put_object_retention(db: const kboot_orm::Db&, bucket: const u8[:], key: 
     let _ = kboot_orm::sqlite_bind_int(su, 6, old_ver);
     let _ = kboot_orm::sqlite_step(su);
     kboot_orm::sqlite_finalize(su);
-    return kboot_orm::db_commit(db);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_concurrency("concurrent object retention update conflict");
+    }
+    return bucket_service::db_commit_or_rollback(db);
 }
 
 @kboot_ddd::CommandHandler("PutObjectLegalHold")
@@ -1233,7 +1367,7 @@ fn cmd_put_object_legal_hold(db: const kboot_orm::Db&, bucket: const u8[:], key:
     let _ = kboot_orm::sqlite_bind_text(su, 3, obj.meta.id[..]);
     let _ = kboot_orm::sqlite_step(su);
     kboot_orm::sqlite_finalize(su);
-    return kboot_orm::db_commit(db);
+    return bucket_service::db_commit_or_rollback(db);
 }
 
 // ---------------------------------------------------------------------------

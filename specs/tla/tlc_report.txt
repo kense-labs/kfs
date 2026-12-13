@@ -51,7 +51,7 @@ reason: 50 distinct states, every action enabled, checks hold: CompleteAndAbortM
 [ObjectLockWORM — base]
 checks: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
 deadlock check: on
-states: 434 generated, 90 distinct, 0 left on queue, depth 8
+states: 434 generated, 90 distinct, 0 left on queue, depth 7
 actions (times enabled): AttemptDelete=42 Done=9 SetLegalHold=64 TickClock=63 UpdateRetention=252
 VERDICT: PASS
 reason: 90 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes

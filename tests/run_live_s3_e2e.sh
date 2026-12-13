@@ -28,7 +28,7 @@ run_one() {
     local drives="$d0,$d1,$d2,$d3"
     local audit_log="$tmpdir/audit.jsonl"
     local srv_log="$tmpdir/server.log"
-    local snap_file="$tmpdir/meta-snap.db"
+    local snap_file="$data_dir/snapshots/meta-snap.db"
     local ak="kfsadmin"
     local sk="kfs-e2e-secret-run-${run_id}"
     local enc_k1="kfs-e2e-master-key-v1-run-${run_id}!!"
@@ -523,12 +523,16 @@ st, _, lcb = s3_req("POST", "/kfs/admin/v1/lifecycle/run?day_secs=1", headers={"
 assert st == 200 and json.loads(lcb)["objects_expired"] >= 1
 assert s3_req("HEAD", "/quota-bkt/tmp/old.txt")[0] == 404
 
-# Prometheus Metrics, Embedded Web Console & Online SQLite Snapshot
+# Prometheus Metrics, Embedded Web Console (auth required) & Online SQLite Snapshot (sandboxed)
 st, _, prom = s3_req("GET", "/minio/v2/metrics/cluster", anon=True)
 assert st == 200 and b"kfs_drives_healthy 4" in prom and b"kfs_shards_repaired_total" in prom
-st, _, con = s3_req("GET", "/kfs/console", anon=True)
+st, _, _ = s3_req("GET", "/kfs/console", anon=True)
+assert st == 403, f"anonymous /kfs/console should be 403, got {st}"
+st, _, con = s3_req("GET", "/kfs/console", headers={"Authorization": f"Bearer {SK}"}, anon=True)
 assert st == 200 and b"RS(2+2)" in con and b"app-bkt" in con
-st, _, _ = s3_req("POST", "/kfs/admin/v1/snapshot", json.dumps({"path": SNAP_FILE}).encode(), headers={"Authorization": f"Bearer {SK}"}, anon=True)
+st, _, _ = s3_req("POST", "/kfs/admin/v1/snapshot", json.dumps({"path": "../escape.db"}).encode(), headers={"Authorization": f"Bearer {SK}"}, anon=True)
+assert st == 400, f"path-traversal snapshot should be 400, got {st}"
+st, _, _ = s3_req("POST", "/kfs/admin/v1/snapshot", json.dumps({"path": "meta-snap.db"}).encode(), headers={"Authorization": f"Bearer {SK}"}, anon=True)
 assert st == 200 and os.path.exists(SNAP_FILE) and os.path.getsize(SNAP_FILE) > 4096
 print("  [OK] IAM, PublicAccessBlock, Quota (507+refund), Lifecycle ILM, Metrics, Console & Snapshot verified")
 PYEOF

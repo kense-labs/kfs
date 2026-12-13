@@ -150,49 +150,85 @@ var g_server_ctx: s3_router::ServerCtx = s3_router::ServerCtx { .. };
 var g_server_stats: s3_router::ServerStats = s3_router::ServerStats { .. };
 var g_raft_state: raft_service::RaftNodeState = raft_service::RaftNodeState { .. };
 var g_require_mtls: bool = false;
-var g_stream_specs: s3_router::StreamGetSpec[32] = [s3_router::StreamGetSpec { .. }; 32];
+struct StreamSlotState {
+    active: bool = false,
+    spec: s3_router::StreamGetSpec = s3_router::StreamGetSpec { .. },
+    parts: object_service::ObjectPartMeta[128] = [object_service::ObjectPartMeta { .. }; 128],
+    part_count: i64 = 0,
+    expected_len: i64 = 0,
+    bytes_sent: i64 = 0,
+}
 
-fn alloc_stream_slot(spec: const s3_router::StreamGetSpec&) -> i64 {
+var g_stream_slots: StreamSlotState[32] = [StreamSlotState { .. }; 32];
+
+// Snapshot part manifest & pin all part content_ids so concurrent Delete/Overwrite GC cannot delete mid-stream.
+fn alloc_stream_slot(db: const kboot_orm::Db&, spec: const s3_router::StreamGetSpec&) -> i64 {
+    var slot: i64 = -1;
     for i in 32 {
-        if !g_stream_specs[i].active {
-            g_stream_specs[i] = spec;
-            return i;
-        }
+        if !g_stream_slots[i].active { slot = i; break; }
     }
-    g_stream_specs[0] = spec;
-    return 0;
-}
-
-fn free_stream_slot(slot: i64) {
-    if slot >= 0 && slot < 32 {
-        g_stream_specs[slot].active = false;
-    }
-}
-
-// Read the `step_idx`-th intersecting part slice for a streaming composite multipart GET (O(1) RAM).
-// Returns: 1 = chunk populated, 0 = stream complete, -1 = read error.
-fn read_stream_chunk(db: const kboot_orm::Db&, slot: i64, step_idx: i64, out: u8[>..]&) -> i32 {
-    out.clear();
-    if slot < 0 || slot >= 32 || !g_stream_specs[slot].active { return 0; }
-    let sp = g_stream_specs[slot];
+    if slot < 0 { return -1; }
     var parts: object_service::ObjectPartMeta[>..] = [];
-    if kboot_ddd::is_err(object_service::qry_object_parts(db, sp.bucket[..], sp.key[..], sp.version_id[..], parts)) {
+    if kboot_ddd::is_err(object_service::qry_object_parts(db, spec.bucket[..], spec.key[..], spec.version_id[..], parts)) {
         return -1;
     }
+    if parts.len == 0 || parts.len > 128 { return -1; }
     var sizes: i64[>..] = [];
     for i in parts.len { sizes.push(parts[i].size_bytes); }
     var plan: raft_ctx::PartSlicePlan[>..] = [];
-    let _ = raft_ctx::plan_multipart_range(sizes[..], sp.range_start, sp.range_end, plan);
+    let planned = raft_ctx::plan_multipart_range(sizes[..], spec.range_start, spec.range_end, plan);
+    let exp = spec.range_end - spec.range_start + 1;
+    if planned != exp || exp < 0 { return -1; }
+
+    g_stream_slots[slot].spec = spec;
+    g_stream_slots[slot].part_count = parts.len;
+    g_stream_slots[slot].expected_len = exp;
+    g_stream_slots[slot].bytes_sent = 0;
+    for i in parts.len {
+        g_stream_slots[slot].parts[i] = parts[i];
+        object_service::pin_content_id(parts[i].content_id[..]);
+    }
+    g_stream_slots[slot].active = true;
+    return slot;
+}
+
+fn free_stream_slot(slot: i64) {
+    if slot >= 0 && slot < 32 && g_stream_slots[slot].active {
+        for i in g_stream_slots[slot].part_count {
+            object_service::unpin_content_id(g_stream_slots[slot].parts[i].content_id[..]);
+        }
+        g_stream_slots[slot].part_count = 0;
+        g_stream_slots[slot].active = false;
+    }
+}
+
+fn stream_slot_complete(slot: i64) -> bool {
+    if slot < 0 || slot >= 32 { return false; }
+    return g_stream_slots[slot].bytes_sent == g_stream_slots[slot].expected_len;
+}
+
+// Read the `step_idx`-th intersecting part slice from the immutable snapshotted manifest (O(1) RAM).
+// Returns: 1 = chunk populated, 0 = stream complete, -1 = read error.
+fn read_stream_chunk(slot: i64, step_idx: i64, out: u8[>..]&) -> i32 {
+    out.clear();
+    if slot < 0 || slot >= 32 || !g_stream_slots[slot].active { return 0; }
+    let pcnt = g_stream_slots[slot].part_count;
+    var sizes: i64[>..] = [];
+    for i in pcnt { sizes.push(g_stream_slots[slot].parts[i].size_bytes); }
+    var plan: raft_ctx::PartSlicePlan[>..] = [];
+    let _ = raft_ctx::plan_multipart_range(sizes[..], g_stream_slots[slot].spec.range_start, g_stream_slots[slot].spec.range_end, plan);
     if step_idx >= plan.len { return 0; }
     let item = plan[step_idx];
+    if item.part_idx < 0 || item.part_idx >= pcnt { return -1; }
     var pbuf: u8[>..] = [];
     var rmet = shard_store::ReadMetrics { .. };
-    let rerr = object_service::qry_read_one_part(g_server_ctx.pool, g_server_ctx.crypto, parts[item.part_idx], pbuf, rmet);
+    let rerr = object_service::qry_read_one_part(g_server_ctx.pool, g_server_ctx.crypto, g_stream_slots[slot].parts[item.part_idx], pbuf, rmet);
     g_server_stats.bitrot_detected += rmet.bitrot_detected;
     g_server_stats.shards_repaired += rmet.repaired_shards;
     if kboot_ddd::is_err(rerr) { return -1; }
     if item.local_start + item.local_len > pbuf.len { return -1; }
     out.append(pbuf[item.local_start..item.local_start + item.local_len]);
+    g_stream_slots[slot].bytes_sent += item.local_len;
     return 1;
 }
 
@@ -206,7 +242,15 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
     var sspec = s3_router::StreamGetSpec { .. };
     s3_router::dispatch_ex(g_server_ctx, db, g_raft_state, req, resp, g_server_stats, sspec);
     if sspec.active {
-        stream_slot = alloc_stream_slot(sspec);
+        stream_slot = alloc_stream_slot(db, sspec);
+        if stream_slot < 0 {
+            var err_resp = kboot_http::Response { .. };
+            kboot_http::resp_bytes(err_resp, 503, "application/xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>Streaming capacity temporarily saturated; retry shortly</Message></Error>");
+            want_close = true;
+            net_tls::format_http_response(req.method[..] == "HEAD", err_resp, false, wbuf);
+            return 1;
+        }
     }
     let ka = !want_close && !is_cancelled();
     let is_head = req.method[..] == "HEAD";
@@ -251,11 +295,12 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
             var step: i64 = 0;
             var ok_stream = true;
             while !is_cancelled() {
-                let rc = read_stream_chunk(db, stream_slot, step, wbuf);
+                let rc = read_stream_chunk(stream_slot, step, wbuf);
                 if rc == 0 { break; }
                 if rc < 0 || await net::write_async(fd, wbuf[..], 30000) <= 0 { ok_stream = false; break; }
                 step += 1;
             }
+            if ok_stream && !stream_slot_complete(stream_slot) { ok_stream = false; }
             free_stream_slot(stream_slot);
             if !ok_stream { break; }
         }
@@ -304,17 +349,25 @@ async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
             parsed = process_http_frame(db, rbuf, wbuf, want_close, stream_slot);
         }
         sent_100 = false;
-        if parsed < 0 { break; }
+        if parsed == -2 {
+            let _ = await crypto_tls::send_async(fd, ch, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
+            break;
+        }
+        if parsed < 0 {
+            let _ = await crypto_tls::send_async(fd, ch, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
+            break;
+        }
         if !(await tls_send_chunked_async(fd, ch, wbuf[..])) { free_stream_slot(stream_slot); break; }
         if stream_slot >= 0 {
             var step: i64 = 0;
             var ok_stream = true;
             while !is_cancelled() {
-                let rc = read_stream_chunk(db, stream_slot, step, wbuf);
+                let rc = read_stream_chunk(stream_slot, step, wbuf);
                 if rc == 0 { break; }
                 if rc < 0 || !(await tls_send_chunked_async(fd, ch, wbuf[..])) { ok_stream = false; break; }
                 step += 1;
             }
+            if ok_stream && !stream_slot_complete(stream_slot) { ok_stream = false; }
             free_stream_slot(stream_slot);
             if !ok_stream { break; }
         }
@@ -366,12 +419,56 @@ async fn lifecycle_bg_task(tick_ms: i32, db: kboot_orm::Db) {
     }
 }
 
+async fn raft_replicate_once_async(db: kboot_orm::Db) {
+    if g_raft_state.role != raft_ctx::ROLE_LEADER { return; }
+    var cur_term: i64 = 0; var voted_for: u8[..63] = ""; var cidx: i64 = 0; var app: i64 = 0;
+    raft_service::load_raft_meta(db, cur_term, voted_for, cidx, app);
+    var lidx: i64 = 0; var lterm: i64 = 0;
+    raft_service::log_last_info(db, lidx, lterm);
+    let pcnt = g_raft_state.peer_count;
+    for pi in pcnt {
+        if g_raft_state.role != raft_ctx::ROLE_LEADER { return; }
+        var req: u8[>..] = [];
+        let max_sent = raft_service::build_append_req(db, g_raft_state, pi, cur_term, cidx, lidx, req);
+        var ep: u8[>..] = []; ep.append(g_raft_state.peers[pi].endpoint[..]);
+        var resp: u8[>..] = [];
+        let st = await raft_service::raft_post_peer_async(ep[..], "/kfs/raft/v1/append", g_server_ctx.cluster_secret[..], req[..], resp);
+        if st != 200 { continue; }
+        if !raft_service::process_append_resp(db, g_raft_state, pi, max_sent, cur_term, cidx, app, resp[..]) {
+            return;
+        }
+    }
+    if g_raft_state.role == raft_ctx::ROLE_LEADER {
+        raft_service::advance_leader_commit(db, g_raft_state, cur_term, voted_for[..], cidx, app);
+    }
+}
+
 async fn raft_bg_task(db: kboot_orm::Db) {
     while !is_cancelled() {
         let _ = await delay_ms(250);
         if is_cancelled() { break; }
-        if g_raft_state.enabled {
-            raft_service::raft_tick(db, g_raft_state, g_server_ctx.cluster_secret[..]);
+        if !g_raft_state.enabled { continue; }
+        if g_raft_state.role == raft_ctx::ROLE_LEADER {
+            await raft_replicate_once_async(db);
+            continue;
+        }
+        var cur_term: i64 = 0; var lidx: i64 = 0; var req: u8[>..] = [];
+        if !raft_service::raft_begin_election(db, g_raft_state, cur_term, lidx, req) { continue; }
+        var votes: i64 = 1;
+        var stepped_down = false;
+        let pcnt = g_raft_state.peer_count;
+        for pi in pcnt {
+            if g_raft_state.role != raft_ctx::ROLE_CANDIDATE { stepped_down = true; break; }
+            var ep: u8[>..] = []; ep.append(g_raft_state.peers[pi].endpoint[..]);
+            var resp: u8[>..] = [];
+            let st = await raft_service::raft_post_peer_async(ep[..], "/kfs/raft/v1/vote", g_server_ctx.cluster_secret[..], req[..], resp);
+            if st != 200 { continue; }
+            let vr = raft_service::raft_apply_vote_resp(db, g_raft_state, cur_term, resp[..]);
+            if vr < 0 { stepped_down = true; break; }
+            if vr > 0 { votes += 1; }
+        }
+        if !stepped_down && raft_service::raft_finish_election(g_raft_state, lidx, votes) {
+            await raft_replicate_once_async(db);
         }
     }
 }
@@ -380,7 +477,7 @@ async fn outbox_bg_task(db: kboot_orm::Db) {
     while !is_cancelled() {
         let _ = await delay_ms(500);
         if is_cancelled() { break; }
-        let _ = enterprise_service::cmd_retry_event_outbox(db, kboot_ddd::now_ms());
+        let _ = await enterprise_service::cmd_retry_event_outbox_async(db, kboot_ddd::now_ms());
     }
 }
 
@@ -649,9 +746,9 @@ fn cmd_admin_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         let src = cordis_cli::get(app, inv, F_SNAP_PATH);
         var raw: u8[>..] = [];
         if !read_file(src, raw) { write_stderr("snapshot restore: failed reading source file\n"); return 1; }
+        if !write_file_atomic(db_path[..], raw[..]) { write_stderr("snapshot restore: write failed\n"); return 1; }
         let _ = delete_file(str(db_path[..], "-wal")[..]);
         let _ = delete_file(str(db_path[..], "-shm")[..]);
-        if !write_file_atomic(db_path[..], raw[..]) { write_stderr("snapshot restore: write failed\n"); return 1; }
         print("kfs snapshot restored from ", src);
         return 0;
     }

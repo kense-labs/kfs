@@ -102,6 +102,9 @@ fn pool_from_csv(drives_csv: const u8[:], parity_arg: i64) -> DrivePool, kboot_d
         m = n / 4;
         if m < 2 { m = 2; }
     }
+    if parity_arg < 0 && n - m > erasure_ctx::MAX_DATA_SHARDS {
+        m = n - erasure_ctx::MAX_DATA_SHARDS;
+    }
     if m >= n {
         return pool, kboot_ddd::err_validation("parity", "parity shards must be strictly less than drive count");
     }
@@ -206,6 +209,7 @@ fn frame_shard(shard_idx: i64, cfg: const erasure_ctx::ErasureConfig&,
 // Returns 1 = healthy, 0 = corrupt/bitrot.
 fn verify_shard_frame(raw: const u8[:], expected_idx: i64, expected_k: i64, expected_m: i64,
                       expected_orig_len: i64, expected_slen: i64) -> bool {
+    if expected_orig_len < 0 || expected_slen < 0 { return false; }
     if raw.len != SHARD_HDR_LEN + expected_slen { return false; }
     if !starts_with(raw, SHARD_MAGIC) { return false; }
     let sidx = get_u32_be(raw, 4) as i64;
@@ -281,15 +285,28 @@ fn put_content(pool: const DrivePool&, content_id: const u8[:],
 
     let wq = erasure_ctx::write_quorum(cfg);
     var written: i64 = 0;
+    var written_mask: bool[32] = [false; 32];
     for s in n {
         let drive = pool.drives[s].path[..];
         let slice = if slen == 0 { "" } else { shards_flat[s * slen..(s + 1) * slen] };
         if write_single_shard_sec(drive, pool.cluster_secret[..], content_id, s, cfg, payload.len, slice) {
             written += 1;
+            written_mask[s] = true;
         }
     }
     if written < wq {
-        delete_content(pool, content_id, n);
+        var dir_p: u8[>..] = [];
+        var file_p: u8[>..] = [];
+        for s in n {
+            if !written_mask[s] { continue; }
+            let drive = pool.drives[s].path[..];
+            if is_remote_drive(drive) {
+                peer_rpc::remote_shard_delete(drive, pool.cluster_secret[..], content_id, s);
+            } else {
+                shard_file_path(drive, content_id, s, dir_p, file_p);
+                let _ = delete_file(file_p[..]);
+            }
+        }
         return 0, written, kboot_ddd::err_infra("erasure_write_quorum", "failed to achieve erasure write quorum across drives");
     }
     return slen, written, kboot_ddd::ok_err();
@@ -303,6 +320,9 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
                auto_repair: bool, payload_out: u8[>..]&,
                metrics: ReadMetrics&) -> kboot_ddd::DomainError {
     payload_out.clear();
+    if orig_len < 0 || slen < 0 {
+        return kboot_ddd::err_validation("shard_meta", "negative object or shard length");
+    }
     let cfg = erasure_ctx::ErasureConfig { data_shards: erasure_k, parity_shards: erasure_m };
     let verr = erasure_ctx::config_validate(cfg);
     if kboot_ddd::is_err(verr) { return verr; }
@@ -317,6 +337,7 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
     var shards_flat: u8[>..] = [];
     shards_flat.resize(n * slen, 0);
     var present: bool[32] = [false; 32];
+    var unreachable: bool[32] = [false; 32];
     var dir_p: u8[>..] = [];
     var file_p: u8[>..] = [];
     var raw: u8[>..] = [];
@@ -330,6 +351,7 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
             if rc != 1 {
                 metrics.missing_detected += 1;
                 present[s] = false;
+                if rc < 0 { unreachable[s] = true; }
                 continue;
             }
         } else {
@@ -360,10 +382,10 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
     let derr = erasure_ctx::rs_decode_and_repair(cfg, orig_len, slen, present[..n], shards_flat, payload_out);
     if kboot_ddd::is_err(derr) { return derr; }
 
-    // Inline read-repair: rewrite any missing or bitrot-corrupted shard to online local or remote drives
+    // Inline read-repair: rewrite any missing or bitrot-corrupted shard to reachable online drives
     if auto_repair && healthy_cnt < n {
         for s in n {
-            if !present[s] {
+            if !present[s] && !unreachable[s] {
                 let drive = pool.drives[s].path[..];
                 let slice = shards_flat[s * slen..(s + 1) * slen];
                 if is_remote_drive(drive) || is_dir(drive) {

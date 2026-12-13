@@ -133,7 +133,7 @@ fn authenticate_request(db: const kboot_orm::Db&, req: const kboot_http::Request
             ok: true,
             principal: iam_ctx::AuthPrincipal {
                 authenticated: true,
-                is_root: sts_role[..] == "admin",
+                is_root: false,
                 access_key: parsed.access_key,
                 role: kboot_ddd::clip(sts_role[..], 31),
                 policy_json: kboot_ddd::clip(sts_pol[..], 4095),

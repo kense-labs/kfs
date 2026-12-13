@@ -225,8 +225,8 @@ echo "=== [GA-3] Full mTLS 1.3 Cross-VM RS(2+2) + OIDC ES256 JWKS + 503 SlowDown
     pkill -x kfs_linux || true
     rm -rf /tmp/kfs-mtls-n1 /tmp/kfs-shared-pki
     mkdir -p /tmp/kfs-mtls-n1/d0 /tmp/kfs-mtls-n1/d1 /tmp/kfs-shared-pki
-    # Boot briefly to generate Pure-K CA + server cert/key in /tmp/kfs-shared-pki
-    /tmp/kfs_linux server --data-dir /tmp/kfs-mtls-n1 --drives /tmp/kfs-mtls-n1/d0,/tmp/kfs-mtls-n1/d1 --parity 1 --port 29991 --enable-tls --https-port 29992 --tls-dir /tmp/kfs-shared-pki >/dev/null 2>&1 &
+    # Boot briefly to generate Pure-K CA + server cert/key in /tmp/kfs-shared-pki with cluster IP SANs
+    KFS_TLS_SAN="${IP1},${IP2},${IP3}" /tmp/kfs_linux server --data-dir /tmp/kfs-mtls-n1 --drives /tmp/kfs-mtls-n1/d0,/tmp/kfs-mtls-n1/d1 --parity 1 --port 29991 --enable-tls --https-port 29992 --tls-dir /tmp/kfs-shared-pki >/dev/null 2>&1 &
     PID=\$!
     for i in \$(seq 1 30); do [[ -f /tmp/kfs-shared-pki/server.crt ]] && break; sleep 0.1; done
     kill \$PID || true; wait \$PID 2>/dev/null || true

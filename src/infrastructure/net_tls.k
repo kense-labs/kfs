@@ -46,6 +46,14 @@ fn sqlite_snapshot(src_db: const u8[:], dst_file: const u8[:]) -> kboot_ddd::Dom
     if src_db.len == 0 || dst_file.len == 0 {
         return kboot_ddd::err_validation("snapshot", "source and destination paths required");
     }
+    if dst_file == src_db || find(dst_file, "..") >= 0 {
+        return kboot_ddd::err_validation("snapshot", "invalid or unsafe snapshot destination path");
+    }
+    for c in dst_file {
+        if c == 0 || c == '\r' || c == '\n' {
+            return kboot_ddd::err_validation("snapshot", "control characters not allowed in snapshot path");
+        }
+    }
     if !file_exists(src_db) {
         return kboot_ddd::err_infra("snapshot_failed", "source metadata database does not exist");
     }
@@ -215,13 +223,52 @@ fn build_x509_p256(subj_cn: const u8[:], issuer_cn: const u8[:],
         der_ext(oid_bc[..], true, bc_leaf[..], exts_body);
         let ku_leaf: u8[4] = [0x03, 0x02, 0x07, 0x80];
         der_ext(oid_ku[..], true, ku_leaf[..], exts_body);
-        let eku_srv: u8[12] = [0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
-        der_ext(oid_eku[..], false, eku_srv[..], exts_body);
+        // EKU: serverAuth (1.3.6.1.5.5.7.3.1) + clientAuth (1.3.6.1.5.5.7.3.2) for full mTLS 1.3
+        let eku_both: u8[22] = [
+            0x30, 0x14,
+            0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+            0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+        ];
+        der_ext(oid_eku[..], false, eku_both[..], exts_body);
         var san_list: u8[>..] = [];
         der_wrap(0x82, "localhost", san_list);
         der_wrap(0x82, "kfs.local", san_list);
         let ip127: u8[4] = [127, 0, 0, 1];
         der_wrap(0x87, ip127[..], san_list);
+        // Optional comma-separated extra DNS/IPv4 SANs via KFS_TLS_SAN env var (for multi-VM mTLS clusters)
+        var extra_sans_buf: u8[>..] = [];
+        let _ = env("KFS_TLS_SAN", extra_sans_buf);
+        let extra_sans = extra_sans_buf[..];
+        var sp: i64 = 0;
+        while sp < extra_sans.len {
+            let cm = find(extra_sans[sp..], ",");
+            let se = if cm < 0 { extra_sans.len } else { sp + cm };
+            let item = trim(extra_sans[sp..se]);
+            if item.len > 0 && item.len <= 253 {
+                // Parse IPv4 a.b.c.d -> tag 0x87, else DNS -> tag 0x82
+                var octs: u8[4] = [0; 4];
+                var oi: i64 = 0;
+                var op: i64 = 0;
+                var is_ip = true;
+                while op < item.len && oi < 4 {
+                    let dot = find(item[op..], ".");
+                    let oe = if dot < 0 { item.len } else { op + dot };
+                    let v, ok = parse_int(item[op..oe], 10);
+                    if !ok || v < 0 || v > 255 { is_ip = false; break; }
+                    octs[oi] = v as! u8;
+                    oi += 1;
+                    if dot < 0 { op = item.len; break; }
+                    op = oe + 1;
+                }
+                if is_ip && oi == 4 && op == item.len {
+                    der_wrap(0x87, octs[..], san_list);
+                } else {
+                    der_wrap(0x82, item, san_list);
+                }
+            }
+            if cm < 0 { break; }
+            sp = se + 1;
+        }
         var san_seq: u8[>..] = [];
         der_wrap(0x30, san_list[..], san_seq);
         der_ext(oid_san[..], false, san_seq[..], exts_body);
@@ -275,8 +322,12 @@ fn ensure_pki(tls_dir: const u8[:]) -> kboot_ddd::DomainError {
         var cp: u8[>..] = []; var kp: u8[>..] = [];
         pem_encode("CERTIFICATE", ca_der[..], cp);
         pem_encode("EC PRIVATE KEY", ca_sec1[..], kp);
-        if !write_file(ca_crt_p[..], cp[..]) || !write_file(ca_key_p[..], kp[..]) {
+        if !write_file(ca_crt_p[..], cp[..]) || !write_file(ca_key_p[..], "") {
             return kboot_ddd::err_infra("pki", "failed writing CA PEM");
+        }
+        let _ = chmod(ca_key_p[..], 384);
+        if !write_file(ca_key_p[..], kp[..]) {
+            return kboot_ddd::err_infra("pki", "failed writing CA key PEM");
         }
         let _ = chmod(ca_key_p[..], 384);
         ca_key_der.clear();
@@ -295,8 +346,12 @@ fn ensure_pki(tls_dir: const u8[:]) -> kboot_ddd::DomainError {
         var cp: u8[>..] = []; var kp: u8[>..] = [];
         pem_encode("CERTIFICATE", srv_der[..], cp);
         pem_encode("EC PRIVATE KEY", srv_sec1[..], kp);
-        if !write_file(srv_crt_p[..], cp[..]) || !write_file(srv_key_p[..], kp[..]) {
+        if !write_file(srv_crt_p[..], cp[..]) || !write_file(srv_key_p[..], "") {
             return kboot_ddd::err_infra("pki", "failed writing server PEM");
+        }
+        let _ = chmod(srv_key_p[..], 384);
+        if !write_file(srv_key_p[..], kp[..]) {
+            return kboot_ddd::err_infra("pki", "failed writing server key PEM");
         }
         let _ = chmod(srv_key_p[..], 384);
     }
@@ -343,15 +398,18 @@ fn decode_aws_chunked(raw: const u8[:], out: u8[>..]&) -> bool {
     var p: i64 = 0;
     while p < raw.len {
         let nl = find(raw[p..], "\r\n");
-        if nl < 0 { return false; }
+        if nl < 0 || nl > 1024 { return false; }
         var hdr = trim(raw[p..p + nl]);
         let semi = find(hdr, ";");
         if semi >= 0 { hdr = trim(hdr[..semi]); }
+        if hdr.len == 0 || hdr.len > 16 { return false; }
         let sz, ok = parse_int(hdr, 16);
-        if !ok || sz < 0 { return false; }
+        if !ok || sz < 0 || sz > MAX_BODY_BYTES { return false; }
         p += nl + 2;
         if sz == 0 { return true; }
-        if p + sz + 2 > raw.len { return false; }
+        if raw.len - p < 2 || sz > raw.len - p - 2 { return false; }
+        if raw[p + sz] != '\r' || raw[p + sz + 1] != '\n' { return false; }
+        if out.len > MAX_BODY_BYTES - sz { return false; }
         out.append(raw[p..p + sz]);
         p += sz + 2;
     }
@@ -385,88 +443,102 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
     let raw_target = rest1[..sp2];
 
     var clen: i64 = 0;
+    var has_clen = false;
     var is_chunked = false;
     var is_aws_chunked = false;
     want_close = false;
 
     var hpos: i64 = if first_nl >= 0 { first_nl + 2 } else { hdr_end };
     while hpos < hdr_end {
-        var lend = hpos;
-        while lend < hdr_end && hdr_block[lend] != '\r' { lend += 1; }
+        let rel_nl = find(hdr_block[hpos..], "\r\n");
+        let lend = if rel_nl < 0 { hdr_end } else { hpos + rel_nl };
         let line = hdr_block[hpos..lend];
-        let col = find(line, ":");
-        if col > 0 {
-            let k = trim(line[..col]);
-            let v = trim(line[col + 1..]);
-            if ci_eq(k, "content-length") {
-                let n, ok = parse_int(v, 10);
-                if !ok || n < 0 { return -1; }
-                clen = n;
-            } else if ci_eq(k, "transfer-encoding") && kboot_http::find_fold(v, "chunked") >= 0 {
-                is_chunked = true;
-            } else if ci_eq(k, "content-encoding") && kboot_http::find_fold(v, "aws-chunked") >= 0 {
-                is_aws_chunked = true;
-            } else if ci_eq(k, "x-amz-content-sha256") && starts_with(v, "STREAMING-") {
-                is_aws_chunked = true;
-            } else if ci_eq(k, "connection") && ci_eq(v, "close") {
-                want_close = true;
-            }
+        // Reject bare CR or LF inside header line (prevents HTTP Request Smuggling & Response Splitting)
+        for ch in line {
+            if ch == '\r' || ch == '\n' || ch == 0 { return -1; }
         }
-        hpos = lend + 2;
+        let col = find(line, ":");
+        if col <= 0 { return -1; }
+        let k = trim(line[..col]);
+        let v = trim(line[col + 1..]);
+        if ci_eq(k, "content-length") {
+            let n, ok = parse_int(v, 10);
+            if !ok || n < 0 { return -1; }
+            if has_clen && n != clen { return -1; }
+            has_clen = true;
+            clen = n;
+        } else if ci_eq(k, "transfer-encoding") && kboot_http::find_fold(v, "chunked") >= 0 {
+            is_chunked = true;
+        } else if ci_eq(k, "content-encoding") && kboot_http::find_fold(v, "aws-chunked") >= 0 {
+            is_aws_chunked = true;
+        } else if ci_eq(k, "x-amz-content-sha256") && starts_with(v, "STREAMING-") {
+            is_aws_chunked = true;
+        } else if ci_eq(k, "connection") && ci_eq(v, "close") {
+            want_close = true;
+        }
+        hpos = if rel_nl < 0 { hdr_end } else { lend + 2 };
     }
 
+    // RFC 9112 §6.3: Reject messages containing both Transfer-Encoding and Content-Length (smuggling defense)
+    if is_chunked && has_clen { return -1; }
     if clen > MAX_BODY_BYTES { return -2; }
     let body_start = hdr_end + 4;
     var consumed: i64 = 0;
     var body_bytes: u8[>..] = [];
 
     if is_chunked {
+        if buf.len > MAX_BODY_BYTES + 65536 { return -2; }
         var cp = body_start;
         var done_chunks = false;
         while cp < buf.len {
             let nl = find(buf[cp..], "\r\n");
-            if nl < 0 { return 0; }
+            if nl < 0 {
+                return if buf.len - cp > 4096 { -1 } else { 0 };
+            }
+            if nl > 4096 { return -1; }
             var hex_s = trim(buf[cp..cp + nl]);
             let semi = find(hex_s, ";");
             if semi >= 0 { hex_s = trim(hex_s[..semi]); }
+            if hex_s.len == 0 || hex_s.len > 16 { return -1; }
             let sz, ok = parse_int(hex_s, 16);
             if !ok || sz < 0 { return -1; }
+            if sz > MAX_BODY_BYTES || body_bytes.len > MAX_BODY_BYTES - sz { return -2; }
             cp += nl + 2;
             if sz == 0 {
-                // Consume optional HTTP/1.1 chunked trailers (e.g. boto3 x-amz-checksum-crc32) up to empty CRLF
+                // Consume bounded HTTP/1.1 chunked trailers (e.g. boto3 x-amz-checksum-crc32) up to empty CRLF
+                let trailer_start = cp;
                 while true {
                     let tnl = find(buf[cp..], "\r\n");
-                    if tnl < 0 { return 0; }
+                    if tnl < 0 {
+                        return if buf.len - trailer_start > 16384 { -1 } else { 0 };
+                    }
                     cp += tnl + 2;
+                    if cp - trailer_start > 16384 { return -1; }
                     if tnl == 0 { break; }
                 }
                 consumed = cp;
                 done_chunks = true;
                 break;
             }
-            if body_bytes.len + sz > MAX_BODY_BYTES { return -2; }
-            if cp + sz + 2 > buf.len { return 0; }
+            if buf.len - cp < 2 || sz > buf.len - cp - 2 { return 0; }
+            if buf[cp + sz] != '\r' || buf[cp + sz + 1] != '\n' { return -1; }
             body_bytes.append(buf[cp..cp + sz]);
             cp += sz + 2;
         }
         if !done_chunks { return 0; }
         if is_aws_chunked && body_bytes.len > 0 {
             var decoded: u8[>..] = [];
-            if decode_aws_chunked(body_bytes[..], decoded) {
-                body_bytes.clear();
-                body_bytes.append(decoded[..]);
-            }
+            if !decode_aws_chunked(body_bytes[..], decoded) { return -1; }
+            body_bytes.clear();
+            body_bytes.append(decoded[..]);
         }
     } else {
-        if buf.len < body_start + clen { return 0; }
+        if buf.len - body_start < clen { return 0; }
         if clen > 0 {
             if is_aws_chunked {
                 var decoded: u8[>..] = [];
-                if decode_aws_chunked(buf[body_start..body_start + clen], decoded) {
-                    body_bytes.append(decoded[..]);
-                } else {
-                    body_bytes.append(buf[body_start..body_start + clen]);
-                }
+                if !decode_aws_chunked(buf[body_start..body_start + clen], decoded) { return -1; }
+                body_bytes.append(decoded[..]);
             } else {
                 body_bytes.append(buf[body_start..body_start + clen]);
             }
@@ -540,6 +612,12 @@ fn s3_status_reason(status: i32) -> const u8[:] {
     return "OK";
 }
 
+fn append_header_safe(out: u8[>..]&, s: const u8[:]) {
+    for c in s {
+        if c != '\r' && c != '\n' && c != 0 { out.push(c); }
+    }
+}
+
 // Format HTTP/1.1 response cleanly, respecting HEAD (preserve explicit Content-Length header & send zero body bytes).
 fn format_http_response(is_head: bool, resp: const kboot_http::Response&, keep_alive: bool, out: u8[>..]&) {
     out.clear();
@@ -552,10 +630,15 @@ fn format_http_response(is_head: bool, resp: const kboot_http::Response&, keep_a
         let h = resp.headers[i];
         if ci_eq(h.name[..], "content-length") { has_cl = true; }
         if ci_eq(h.name[..], "content-type") { has_ct = true; }
-        format(out, h.name[..], ": ", h.value[..], "\r\n");
+        append_header_safe(out, h.name[..]);
+        out.append(": ");
+        append_header_safe(out, h.value[..]);
+        out.append("\r\n");
     }
     if !has_ct && resp.content_type.len > 0 && resp.status != 204 && resp.status != 304 {
-        format(out, "Content-Type: ", resp.content_type[..], "\r\n");
+        out.append("Content-Type: ");
+        append_header_safe(out, resp.content_type[..]);
+        out.append("\r\n");
     }
     if !has_cl && resp.status != 204 && resp.status != 304 {
         format(out, "Content-Length: ", resp.body.len, "\r\n");

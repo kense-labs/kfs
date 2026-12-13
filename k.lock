@@ -8,7 +8,7 @@ path	kboot_http	../kboot/packages/kboot-http	0.5.0		625577c4326b29c112a6edc7312b
 path	kboot_orm	../kboot/packages/kboot-orm	0.5.0		50ee136396e2d8b37d5d3085455aa89a508f3d9c6385259ef1c40b61ea9c0ad2	
 path	kboot_realtime	../kboot/packages/kboot-realtime	0.5.0		942a03c407a4c94d1bc1ad287b7380d9fb20f37456abc84942c26d4d2937a0f3	
 path	cordis_cli	vendor/cordis	1.0.0		f6fa62ff4c137de8c356581123272e5c121a41a74b9e623e0f6b93f934466c07	
-path	crypto_tls	vendor/k-crypto-tls	0.1.0		127543fe79e2deeaaf54c3cb57f146bb1fcbfc8616d36861e8f89f863796fd79	
+path	crypto_tls	vendor/k-crypto-tls	0.1.0		8f55bb78f0b9478447bc4052c44c34f50c1c33b02edc4fe30c5ee36bbb8b73dc	
 path	kboot_validation	../kboot/packages/kboot-validation	0.5.0		2cc6742bf632f516757aa64ceee7e7ea18c58ccfaee4552a8e5b2515c4441176	
 path	kboot_queue	../kboot/packages/kboot-queue	0.5.0		41e9b75a352803716973787f5c658d6d3f5579e0333265f611f5ac1a6caf565b	
 path	kboot_workflow	../kboot/packages/kboot-workflow	0.5.0		6dd00a72cd0d75bb5868ffacb51376881c8cab4c8a82901065ca06de81829015	
@@ -60,4 +60,4 @@ edge	15	4	run
 edge	15	10	run	
 edge	15	5	run	
 edge	15	6	run	
-checksum	198d31e55fedf5f78443b760d73b8ff13a7d35c05a823234ffb310ea5af579fd
+checksum	d2a078e3020f85fdae419a7dc07a499de910667daac05bcb6ed5a4fac09ccc1f

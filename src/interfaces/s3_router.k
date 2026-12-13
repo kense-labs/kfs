@@ -62,6 +62,8 @@ fn check_tenant_rate_limit(actor: const u8[:], max_qps: i64) -> bool {
     let now_m = kboot_ddd::now_ms();
     let eff = if actor.len > 0 { actor } else { "anonymous" };
     var slot: i64 = -1;
+    var oldest_idx: i64 = 0;
+    var oldest_ms: i64 = g_rate_buckets[0].last_refill_ms;
     for i in 32 {
         if g_rate_buckets[i].actor[..] == eff {
             slot = i;
@@ -70,12 +72,19 @@ fn check_tenant_rate_limit(actor: const u8[:], max_qps: i64) -> bool {
         if slot < 0 && g_rate_buckets[i].actor.len == 0 {
             slot = i;
         }
+        if g_rate_buckets[i].last_refill_ms < oldest_ms {
+            oldest_ms = g_rate_buckets[i].last_refill_ms;
+            oldest_idx = i;
+        }
     }
-    if slot < 0 { slot = 0; }
+    let evicted = slot < 0;
+    if evicted { slot = oldest_idx; }
     if g_rate_buckets[slot].actor[..] != eff {
+        // Use conservative initial tokens on LRU eviction to prevent multi-key thrashing bypass
+        let init_toks: i64 = if evicted { 1 } else { max_qps };
         g_rate_buckets[slot] = raft_ctx::TokenBucket {
             actor: kboot_ddd::clip(eff, 63),
-            tokens: max_qps,
+            tokens: init_toks,
             capacity: max_qps,
             refill_per_sec: max_qps,
             last_refill_ms: now_m,
@@ -533,13 +542,29 @@ fn handle_admin(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http
         let doc, jerr = json::parse(req.body[..], nodes, jbuf);
         if jerr.len > 0 || !doc { kboot_http::resp_json(resp, 400, "{\"error\":\"invalid_json\"}"); return; }
         let dst, ok1 = json::as_string(json::member(doc, "path"));
-        if !ok1 || dst.len == 0 { kboot_http::resp_json(resp, 400, "{\"error\":\"missing_path\"}"); return; }
-        let err = net_tls::sqlite_snapshot(ctx.db_path[..], dst);
+        if !ok1 || dst.len == 0 || dst.len > 127 || find(dst, "/") >= 0 || find(dst, "\\") >= 0 || find(dst, "..") >= 0 {
+            kboot_http::resp_json(resp, 400, "{\"error\":\"invalid_snapshot_filename\"}");
+            return;
+        }
+        // Restrict HTTP snapshot targets to `<data_dir>/snapshots/<safe_filename>` (prevents arbitrary file overwrite)
+        let dbp = ctx.db_path[..];
+        var last_sl: i64 = -1;
+        for i in dbp.len { if dbp[i] == '/' { last_sl = i; } }
+        var snap_dir: u8[>..] = [];
+        if last_sl > 0 { format(snap_dir, dbp[..last_sl], "/snapshots"); } else { snap_dir.append("./snapshots"); }
+        let _ = net_tls::mkdir_p(snap_dir[..]);
+        var safe_dst: u8[>..] = [];
+        format(safe_dst, snap_dir[..], "/", dst);
+        let err = net_tls::sqlite_snapshot(ctx.db_path[..], safe_dst[..]);
         if kboot_ddd::is_err(err) {
             kboot_http::resp_json(resp, 500, "{\"error\":\"snapshot_failed\"}");
             return;
         }
-        kboot_http::resp_json(resp, 200, "{\"status\":\"snapshot_saved\"}");
+        var out_j: u8[>..] = [];
+        out_j.append("{\"status\":\"snapshot_saved\",\"path\":");
+        json::format_string(out_j, safe_dst[..]);
+        out_j.push('}');
+        kboot_http::resp_json(resp, 200, out_j[..]);
         return;
     }
     let ectx = make_ectx(ctx);
@@ -592,8 +617,14 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
         return;
     }
 
-    // 3. Embedded Web Console
+    // 3. Embedded Web Console (requires admin authentication to prevent unauthenticated bucket/quota disclosure)
     if method == "GET" && (path == "/kfs/console" || path == "/kfs/console/") {
+        let con_auth = s3_auth::authenticate_request(db, req, ctx.root_access_key[..], ctx.root_secret_key[..], kboot_ddd::now_sec());
+        if !con_auth.ok || !con_auth.principal.authenticated || (!con_auth.principal.is_root && con_auth.principal.role[..] != "admin") {
+            kboot_http::resp_set_header(resp, "WWW-Authenticate", "Bearer realm=\"KFS Console\"");
+            kboot_http::resp_text(resp, 403, "Forbidden: admin authentication required for KFS Console\n");
+            return;
+        }
         var html: u8[>..] = [];
         render_console_html(db, ctx.pool, stats, html);
         kboot_http::resp_html(resp, 200, html[..]);
@@ -685,7 +716,18 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
     let key = key_buf[..];
 
     // 7b. Raft HA Follower-to-Leader Transparent Forwarding for S3 Mutations
+    // Enforce full S3 authentication + IAM/bucket-policy authorization on the Follower BEFORE forwarding!
     if raft_state.enabled && raft_state.role != raft_ctx::ROLE_LEADER && (method == "PUT" || method == "DELETE") {
+        let fwd_action: const u8[:] = if key.len == 0 {
+            if method == "PUT" { "s3:CreateBucket" } else { "s3:DeleteBucket" }
+        } else {
+            if method == "PUT" { "s3:PutObject" } else { "s3:DeleteObject" }
+        };
+        if !principal.authenticated || !check_s3_authz(db, principal, fwd_action, bucket, key) {
+            reply_s3_err(resp, 403, "AccessDenied", "Access Denied", path, req_id[..]);
+            s3_auth::write_audit_event(ctx.audit_log_path[..], req_id[..], principal, method, path, fwd_action, 403);
+            return;
+        }
         var fwd_path: u8[>..] = [];
         format(fwd_path, "/", bucket);
         if key.len > 0 { format(fwd_path, "/", key); }
@@ -700,8 +742,19 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
     // A. BUCKET-LEVEL OPERATIONS (`key.len == 0`)
     // =========================================================================
     if key.len == 0 {
-        // Subresources: ?notification and ?replication
-        if (has_query_flag(req, "notification") || has_query_flag(req, "replication")) && principal.authenticated {
+        // Subresources: ?notification and ?replication (enforce IAM & bucket-policy authorization)
+        if has_query_flag(req, "notification") || has_query_flag(req, "replication") {
+            let sub_act: const u8[:] = if has_query_flag(req, "notification") {
+                if method == "GET" { "s3:GetBucketNotification" } else { "s3:PutBucketNotification" }
+            } else {
+                if method == "GET" { "s3:GetReplicationConfiguration" }
+                else if method == "DELETE" { "s3:DeleteReplicationConfiguration" }
+                else { "s3:PutReplicationConfiguration" }
+            };
+            if !check_s3_authz(db, principal, sub_act, bucket, "") {
+                reply_s3_err(resp, 403, "AccessDenied", "Access Denied", path, req_id[..]);
+                return;
+            }
             if protocol_router::handle_bucket_enterprise_sub(db, req, resp, bucket, req_id[..]) {
                 return;
             }
@@ -970,10 +1023,7 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
 
         // Subresource: ?delete (POST /{bucket}?delete — Conditional Bulk DeleteObjects)
         if has_query_flag(req, "delete") && method == "POST" {
-            if !check_s3_authz(db, principal, "s3:DeleteObject", bucket, "*") {
-                reply_s3_err(resp, 403, "AccessDenied", "Access Denied", path, req_id[..]); return;
-            }
-            // Enforce Content-MD5 or x-amz-checksum-* (RustFS parity!)
+            // Enforce Content-MD5 or verified x-amz-checksum-* (RustFS parity!)
             let cmd5 = trim(kboot_http::req_header(req, "Content-MD5"));
             let csha = trim(kboot_http::req_header(req, "x-amz-checksum-sha256"));
             let ccrc = trim(kboot_http::req_header(req, "x-amz-checksum-crc32c"));
@@ -989,6 +1039,22 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
                     return;
                 }
             }
+            if csha.len > 0 {
+                var calc_s: u8[>..] = [];
+                crypto_hash::sha256_b64(req.body[..], calc_s);
+                if !kboot_auth::ct_eq(csha, calc_s[..]) {
+                    reply_s3_err(resp, 400, "BadDigest", "x-amz-checksum-sha256 mismatch on DeleteObjects", path, req_id[..]);
+                    return;
+                }
+            }
+            if ccrc.len > 0 {
+                var calc_c: u8[>..] = [];
+                crypto_hash::crc32c_b64(req.body[..], calc_c);
+                if !kboot_auth::ct_eq(ccrc, calc_c[..]) {
+                    reply_s3_err(resp, 400, "BadDigest", "x-amz-checksum-crc32c mismatch on DeleteObjects", path, req_id[..]);
+                    return;
+                }
+            }
             var quiet = false;
             var items: object_service::BulkDeleteReqItem[>..] = [];
             if !s3_xml::parse_delete_objects_xml(req.body[..], quiet, items) {
@@ -996,10 +1062,34 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
                 return;
             }
             let bypass = kboot_http::eq_fold(trim(kboot_http::req_header(req, "x-amz-bypass-governance-retention")), "true");
-            let can_bypass = check_s3_authz(db, principal, "s3:BypassGovernanceRetention", bucket, "*");
+            // Enforce per-item IAM/Bucket-Policy authorization (prevents explicit Deny bypass on specific prefixes!)
             var results: object_service::BulkDeleteRespItem[>..] = [];
-            let err = object_service::cmd_delete_objects_bulk(db, ctx.pool, bucket, items[..], bypass, can_bypass, corr, results);
-            if kboot_ddd::is_err(err) { reply_domain_err(resp, err, path, req_id[..]); return; }
+            var allowed_items: object_service::BulkDeleteReqItem[>..] = [];
+            var all_bypass_ok = true;
+            for i in items.len {
+                let k = items[i].key[..];
+                if !check_s3_authz(db, principal, "s3:DeleteObject", bucket, k) {
+                    results.push(object_service::BulkDeleteRespItem {
+                        key: items[i].key,
+                        version_id: items[i].version_id,
+                        ok: false,
+                        err_code: "AccessDenied",
+                        err_msg: "Access Denied",
+                        ..
+                    });
+                } else {
+                    if bypass && !check_s3_authz(db, principal, "s3:BypassGovernanceRetention", bucket, k) {
+                        all_bypass_ok = false;
+                    }
+                    allowed_items.push(items[i]);
+                }
+            }
+            if allowed_items.len > 0 {
+                var ok_res: object_service::BulkDeleteRespItem[>..] = [];
+                let err = object_service::cmd_delete_objects_bulk(db, ctx.pool, bucket, allowed_items[..], bypass, all_bypass_ok, corr, ok_res);
+                if kboot_ddd::is_err(err) { reply_domain_err(resp, err, path, req_id[..]); return; }
+                for i in ok_res.len { results.push(ok_res[i]); }
+            }
             var xml: u8[>..] = [];
             s3_xml::format_delete_result_xml(results[..], quiet, xml);
             reply_xml(resp, 200, req_id[..], xml[..]);
@@ -1044,7 +1134,7 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
                 rpl.append(",\"owner\":"); json::format_string(rpl, principal.access_key[..]);
                 rpl.append(",\"object_lock\":"); rpl.append(if olock { "true" } else { "false" });
                 rpl.push('}');
-                raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "CREATE_BUCKET", rpl[..]);
+                let _ = raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "CREATE_BUCKET", rpl[..]);
             }
             kboot_http::resp_set_header(resp, "x-amz-request-id", req_id[..]);
             kboot_http::resp_set_header(resp, "Location", path);
@@ -1079,7 +1169,7 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
             if raft_state.enabled && raft_state.role == raft_ctx::ROLE_LEADER {
                 var rpl: u8[>..] = [];
                 rpl.append("{\"name\":"); json::format_string(rpl, bucket); rpl.push('}');
-                raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "DELETE_BUCKET", rpl[..]);
+                let _ = raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "DELETE_BUCKET", rpl[..]);
             }
             kboot_http::resp_set_header(resp, "x-amz-request-id", req_id[..]);
             kboot_http::resp_empty(resp, 204);
@@ -1140,7 +1230,10 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
         let sc = extract_ssec(req, ssec_key, ssec_md5, ssec_err);
         if sc < 0 { reply_domain_err(resp, ssec_err, path, req_id[..]); return; }
         let sse_hdr = trim(kboot_http::req_header(req, "x-amz-server-side-encryption"));
-        let sse_m: const u8[:] = if sc == 1 { "SSE-C" } else if sse_hdr == "AES256" { "AES256" } else { "NONE" };
+        let sse_m: const u8[:] = if sc == 1 { "SSE-C" }
+            else if sse_hdr == "aws:kms" { "aws:kms" }
+            else if sse_hdr == "AES256" || ctx.crypto.default_sse_s3 { "AES256" }
+            else { "NONE" };
         var up = multipart_ctx::MultipartUploadAggregate { .. };
         let err = multipart_service::cmd_create_upload(db, bucket, key, ct, um[..], sse_m, ctx.crypto.key_id[..], ssec_md5[..], corr, up);
         if kboot_ddd::is_err(err) { reply_domain_err(resp, err, path, req_id[..]); return; }
@@ -1168,6 +1261,9 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
                 var sb: u8[>..] = []; var sk: u8[>..] = []; var sv: u8[>..] = [];
                 if !parse_copy_source(copy_src, sb, sk, sv) {
                     reply_s3_err(resp, 400, "InvalidArgument", "Malformed x-amz-copy-source", path, req_id[..]); return;
+                }
+                if !check_s3_authz(db, principal, "s3:GetObject", sb[..], sk[..]) {
+                    reply_s3_err(resp, 403, "AccessDenied", "Access Denied to copy source", path, req_id[..]); return;
                 }
                 let crange = kboot_http::req_header(req, "x-amz-copy-source-range");
                 let err = multipart_service::cmd_upload_part_copy(db, ctx.pool, ctx.crypto, bucket, key, q_uid[..], pnum, sb[..], sk[..], sv[..], crange, etag);
@@ -1451,19 +1547,23 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
             rpl.append(",\"version_id\":"); json::format_string(rpl, out_obj.version_id[..]);
             rpl.append(",\"content_id\":"); json::format_string(rpl, out_obj.content_id[..]);
             rpl.append(",\"size_bytes\":"); format(rpl, out_obj.size_bytes);
-            rpl.append(",\"stored_len\":"); format(rpl, out_obj.size_bytes);
+            rpl.append(",\"stored_len\":"); format(rpl, out_obj.stored_len);
             rpl.append(",\"etag\":"); json::format_string(rpl, out_obj.etag[..]);
             rpl.append(",\"sha256_hex\":"); json::format_string(rpl, out_obj.sha256_hex[..]);
             rpl.append(",\"crc32c_hex\":"); json::format_string(rpl, out_obj.crc32c_hex[..]);
             rpl.append(",\"content_type\":"); json::format_string(rpl, out_obj.content_type[..]);
+            rpl.append(",\"user_meta_json\":"); json::format_string(rpl, out_obj.user_meta_json[..]);
             rpl.append(",\"sse_mode\":"); json::format_string(rpl, out_obj.sse_mode[..]);
             rpl.append(",\"sse_key_id\":"); json::format_string(rpl, out_obj.sse_key_id[..]);
             rpl.append(",\"erasure_k\":"); format(rpl, out_obj.erasure_k);
             rpl.append(",\"erasure_m\":"); format(rpl, out_obj.erasure_m);
             rpl.append(",\"shard_size\":"); format(rpl, out_obj.shard_size);
+            rpl.append(",\"retention_mode\":"); json::format_string(rpl, out_obj.retention_mode[..]);
+            rpl.append(",\"retain_until_sec\":"); format(rpl, out_obj.retain_until_sec);
+            rpl.append(",\"legal_hold\":"); rpl.append(if out_obj.legal_hold { "true" } else { "false" });
             rpl.append(",\"seq\":"); format(rpl, out_obj.seq);
             rpl.push('}');
-            raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "PUT_OBJECT_META", rpl[..]);
+            let _ = raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "PUT_OBJECT_META", rpl[..]);
         }
         enterprise_service::cmd_emit_object_event(db, bucket, key, "s3:ObjectCreated:Put", out_obj.size_bytes, out_obj.etag[..]);
         s3_auth::write_audit_event(ctx.audit_log_path[..], req_id[..], principal, method, path, "s3:PutObject", 200);
@@ -1650,8 +1750,11 @@ fn dispatch_ex(ctx: ServerCtx&, db: const kboot_orm::Db&, raft_state: raft_servi
         if raft_state.enabled && raft_state.role == raft_ctx::ROLE_LEADER {
             var rpl: u8[>..] = [];
             rpl.append("{\"bucket\":"); json::format_string(rpl, bucket);
-            rpl.append(",\"key\":"); json::format_string(rpl, key); rpl.push('}');
-            raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "DELETE_OBJECT_META", rpl[..]);
+            rpl.append(",\"key\":"); json::format_string(rpl, key);
+            rpl.append(",\"version_id\":"); json::format_string(rpl, dres.version_id[..]);
+            rpl.append(",\"delete_marker\":"); rpl.append(if dres.delete_marker { "true" } else { "false" });
+            rpl.push('}');
+            let _ = raft_service::raft_propose(db, raft_state, ctx.cluster_secret[..], "DELETE_OBJECT_META", rpl[..]);
         }
         enterprise_service::cmd_emit_object_event(db, bucket, key, "s3:ObjectRemoved:Delete", 0, "");
         s3_auth::write_audit_event(ctx.audit_log_path[..], req_id[..], principal, method, path, "s3:DeleteObject", 204);

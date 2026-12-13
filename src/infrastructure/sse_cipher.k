@@ -29,15 +29,8 @@ fn derive_subkey(domain: const u8[:], key: const u8[:]) -> u8[32] {
     return kboot_auth::sha256(buf[..]);
 }
 
-fn fill_nonce(nonce: u8[16]&) {
-    if !random_bytes(nonce[..]) {
-        let s1 = random_seed() ^ (clock_ns() as! u64);
-        let s2 = random_seed() ^ (time_ns() as! u64);
-        for i in 8 {
-            nonce[i] = ((s1 >> ((i * 8) as u64)) & 0xFF) as! u8;
-            nonce[8 + i] = ((s2 >> ((i * 8) as u64)) & 0xFF) as! u8;
-        }
-    }
+fn fill_nonce(nonce: u8[16]&) -> bool {
+    return random_bytes(nonce[..]);
 }
 
 fn ctr_xor(enc_key: const u8[32]&, nonce: const u8[:], input: const u8[:], out: u8[>..]&) {
@@ -89,7 +82,9 @@ fn encrypt_sse_s3(master_key: const u8[:], key_id: const u8[:],
         return kboot_ddd::err_validation("key_id", "invalid SSE-S3 key_id");
     }
     var nonce: u8[16] = [0; 16];
-    fill_nonce(nonce);
+    if !fill_nonce(nonce) {
+        return kboot_ddd::err_infra("rng_failed", "OS CSPRNG failed generating SSE nonce");
+    }
 
     let enc_key = derive_subkey("kfs-sse-s3-enc-v1:", master_key);
     let mac_key = derive_subkey("kfs-sse-s3-mac-v1:", master_key);
@@ -188,7 +183,9 @@ fn encrypt_sse_c(customer_key: const u8[:], plaintext: const u8[:], out: u8[>..]
         return kboot_ddd::err_validation("SSE-C", "customer key must be 32 bytes");
     }
     var nonce: u8[16] = [0; 16];
-    fill_nonce(nonce);
+    if !fill_nonce(nonce) {
+        return kboot_ddd::err_infra("rng_failed", "OS CSPRNG failed generating SSE nonce");
+    }
     let enc_key = derive_subkey("kfs-sse-c-enc-v1:", customer_key);
     let mac_key = derive_subkey("kfs-sse-c-mac-v1:", customer_key);
 
@@ -232,14 +229,8 @@ fn decrypt_sse_c(customer_key: const u8[:], envelope: const u8[:], out: u8[>..]&
 // Anchored in StsSessionAndKmsEnvelope.tla (`TamperedKmsEnvelopeFailsClosed`).
 // ---------------------------------------------------------------------------
 
-fn generate_dek(dek: u8[32]&) {
-    if !random_bytes(dek[..]) {
-        var n1: u8[16] = [0; 16];
-        var n2: u8[16] = [0; 16];
-        fill_nonce(n1);
-        fill_nonce(n2);
-        for i in 16 { dek[i] = n1[i]; dek[16 + i] = n2[i]; }
-    }
+fn generate_dek(dek: u8[32]&) -> bool {
+    return random_bytes(dek[..]);
 }
 
 fn encrypt_sse_kms(dek: const u8[:], wrapped_dek: const u8[:],
@@ -248,7 +239,9 @@ fn encrypt_sse_kms(dek: const u8[:], wrapped_dek: const u8[:],
         return kboot_ddd::err_validation("SSE-KMS", "invalid DEK or wrapped DEK length");
     }
     var nonce: u8[16] = [0; 16];
-    fill_nonce(nonce);
+    if !fill_nonce(nonce) {
+        return kboot_ddd::err_infra("rng_failed", "OS CSPRNG failed generating SSE nonce");
+    }
     let enc_key = derive_subkey("kfs-sse-kms-enc-v1:", dek);
     let mac_key = derive_subkey("kfs-sse-kms-mac-v1:", dek);
 

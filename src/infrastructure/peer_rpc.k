@@ -32,8 +32,42 @@ struct ParsedUrl {
     path: u8[..511] = "/",
 }
 
+fn has_ctrl_or_space(s: const u8[:]) -> bool {
+    for c in s {
+        if c <= 32 || c == 127 { return true; }
+    }
+    return false;
+}
+
+fn has_crlf_or_nul(s: const u8[:]) -> bool {
+    for c in s {
+        if c == '\r' || c == '\n' || c == 0 { return true; }
+    }
+    return false;
+}
+
+fn valid_kms_key_name(name: const u8[:]) -> bool {
+    if name.len == 0 || name.len > 63 { return false; }
+    for c in name {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+fn is_ssrf_blocked_host(host: const u8[:]) -> bool {
+    if host == "169.254.169.254" || host == "169.254.170.2" ||
+       host == "metadata.google.internal" || host == "0.0.0.0" || host == "::" ||
+       starts_with(host, "169.254.") {
+        return true;
+    }
+    return false;
+}
+
 fn parse_http_url(raw: const u8[:], out: ParsedUrl&) -> bool {
     out = ParsedUrl { .. };
+    if raw.len == 0 || has_ctrl_or_space(raw) { return false; }
     let is_tls = starts_with(raw, "https://");
     if !is_tls && !starts_with(raw, "http://") { return false; }
     out.is_tls = is_tls;
@@ -42,7 +76,7 @@ fn parse_http_url(raw: const u8[:], out: ParsedUrl&) -> bool {
     let slash = find(rest, "/");
     let hostport = if slash < 0 { rest } else { rest[..slash] };
     let path = if slash < 0 { "/" } else { rest[slash..] };
-    if hostport.len == 0 { return false; }
+    if hostport.len == 0 || hostport.len > 127 || path.len > 511 { return false; }
     let colon = find(hostport, ":");
     if colon >= 0 {
         let h = hostport[..colon];
@@ -64,19 +98,23 @@ fn decode_chunked_resp(raw: const u8[:], out: u8[>..]&) -> bool {
     var pos: i64 = 0;
     while pos < raw.len {
         let crlf = find(raw[pos..], "\r\n");
-        if crlf < 0 { return false; }
+        if crlf < 0 || crlf > 1024 { return false; }
         var sz_line = raw[pos..pos + crlf];
         let semi = find(sz_line, ";");
         if semi >= 0 { sz_line = sz_line[..semi]; }
-        let csz, ok = parse_int(trim(sz_line), 16);
-        if !ok || csz < 0 { return false; }
+        let trimmed = trim(sz_line);
+        if trimmed.len == 0 || trimmed.len > 16 { return false; }
+        let csz, ok = parse_int(trimmed, 16);
+        if !ok || csz < 0 || csz > 268435456 { return false; }
         pos += crlf + 2;
         if csz == 0 { return true; }
-        if pos + csz + 2 > raw.len { return false; }
+        if raw.len - pos < 2 || csz > raw.len - pos - 2 { return false; }
+        if raw[pos + csz] != '\r' || raw[pos + csz + 1] != '\n' { return false; }
+        if out.len > 268435456 - csz { return false; }
         out.append(raw[pos..pos + csz]);
         pos += csz + 2;
     }
-    return true;
+    return false;
 }
 
 fn tls_write_chunked(fd: i64, ch: crypto_tls::Channel&, data: const u8[:]) -> bool {
@@ -88,6 +126,86 @@ fn tls_write_chunked(fd: i64, ch: crypto_tls::Channel&, data: const u8[:]) -> bo
         off += take;
     }
     return true;
+}
+
+fn parse_http_resp_raw(is_head: bool, raw: const u8[:], resp_body_out: u8[>..]&) -> i32 {
+    resp_body_out.clear();
+    let sep = find(raw, "\r\n\r\n");
+    if sep < 12 { return -1; }
+    let hdrs = raw[..sep];
+    let body_raw = raw[sep + 4..];
+
+    let sp1 = find(hdrs, " ");
+    if sp1 < 0 || sp1 + 4 > hdrs.len { return -1; }
+    let st_i, sok = parse_int(hdrs[sp1 + 1..sp1 + 4], 10);
+    if !sok { return -1; }
+
+    if is_head { return st_i as! i32; }
+
+    var is_chunked = false;
+    var clen: i64 = -1;
+    var hpos: i64 = 0;
+    while hpos < hdrs.len {
+        let nl = find(hdrs[hpos..], "\r\n");
+        let end = if nl < 0 { hdrs.len } else { hpos + nl };
+        let line = hdrs[hpos..end];
+        let col = find(line, ":");
+        if col > 0 {
+            let k = trim(line[..col]);
+            let v = trim(line[col + 1..]);
+            if kboot_http::eq_fold(k, "transfer-encoding") && kboot_http::find_fold(v, "chunked") >= 0 {
+                is_chunked = true;
+            } else if kboot_http::eq_fold(k, "content-length") {
+                let cv, cok = parse_int(v, 10);
+                if cok && cv >= 0 { clen = cv; }
+            }
+        }
+        if nl < 0 { break; }
+        hpos = end + 2;
+    }
+
+    if is_chunked {
+        if !decode_chunked_resp(body_raw, resp_body_out) { return -1; }
+    } else if clen >= 0 {
+        if body_raw.len < clen { return -1; }
+        resp_body_out.append(body_raw[..clen]);
+    } else {
+        resp_body_out.append(body_raw);
+    }
+    return st_i as! i32;
+}
+
+// Perform a non-blocking async HTTP/1.1 request on task_scope (for Raft, Outbox, Follower forwarding).
+// Falls back to synchronous TLS 1.3 handshake/transfer when URL is https://.
+async fn http_call_async(method: const u8[:], url: const u8[:], extra_headers: const u8[:],
+                         req_body: const u8[:], timeout_ms: i32, resp_body_out: u8[>..]&) -> i32 {
+    var pu = ParsedUrl { .. };
+    if !parse_http_url(url, pu) { resp_body_out.clear(); return -1; }
+    if pu.is_tls {
+        var tmp: u8[>..] = [];
+        let st_t = http_call(method, url, extra_headers, req_body, timeout_ms, tmp);
+        resp_body_out.clear();
+        resp_body_out.append(tmp[..]);
+        return st_t;
+    }
+    let fd = await net::connect_tcp_async(pu.host[..], pu.port, timeout_ms);
+    if fd <= 0 { resp_body_out.clear(); return -1; }
+    defer net::close(fd);
+
+    var req_buf: u8[>..] = [];
+    format(req_buf, method, " ", pu.path[..], " HTTP/1.1\r\nHost: ", pu.host[..], ":", pu.port,
+           "\r\nConnection: close\r\nContent-Length: ", req_body.len, "\r\n");
+    if extra_headers.len > 0 { req_buf.append(extra_headers); }
+    req_buf.append("\r\n");
+    if req_body.len > 0 { req_buf.append(req_body); }
+
+    if !(await net::write_all_async(fd, req_buf[..], timeout_ms)) { resp_body_out.clear(); return -1; }
+    var raw: u8[>..] = [];
+    while raw.len < 268435456 {
+        let n = await net::read_async(fd, raw, 65536, timeout_ms);
+        if n <= 0 { break; }
+    }
+    return parse_http_resp_raw(method == "HEAD", raw[..], resp_body_out);
 }
 
 // Perform a synchronous HTTP/1.1 or Pure-K TLS 1.3 / mTLS request.
@@ -136,52 +254,7 @@ fn http_call(method: const u8[:], url: const u8[:], extra_headers: const u8[:],
             if n <= 0 { break; }
         }
     }
-    let sep = find(raw[..], "\r\n\r\n");
-    if sep < 12 { return -1; }
-    let hdrs = raw[..sep];
-    let body_raw = raw[sep + 4..];
-
-    // Parse status line: HTTP/1.1 200 OK
-    let sp1 = find(hdrs, " ");
-    if sp1 < 0 || sp1 + 4 > hdrs.len { return -1; }
-    let st_i, sok = parse_int(hdrs[sp1 + 1..sp1 + 4], 10);
-    if !sok { return -1; }
-
-    if method == "HEAD" {
-        return st_i as! i32;
-    }
-
-    // Check Transfer-Encoding: chunked
-    var is_chunked = false;
-    var clen: i64 = -1;
-    var hpos: i64 = 0;
-    while hpos < hdrs.len {
-        let nl = find(hdrs[hpos..], "\r\n");
-        let end = if nl < 0 { hdrs.len } else { hpos + nl };
-        let line = hdrs[hpos..end];
-        let col = find(line, ":");
-        if col > 0 {
-            let k = trim(line[..col]);
-            let v = trim(line[col + 1..]);
-            if kboot_http::eq_fold(k, "transfer-encoding") && find(v, "chunked") >= 0 {
-                is_chunked = true;
-            } else if kboot_http::eq_fold(k, "content-length") {
-                let cv, cok = parse_int(v, 10);
-                if cok && cv >= 0 { clen = cv; }
-            }
-        }
-        if nl < 0 { break; }
-        hpos = end + 2;
-    }
-
-    if is_chunked {
-        let _ = decode_chunked_resp(body_raw, resp_body_out);
-    } else if clen >= 0 && clen <= body_raw.len {
-        resp_body_out.append(body_raw[..clen]);
-    } else {
-        resp_body_out.append(body_raw);
-    }
-    return st_i as! i32;
+    return parse_http_resp_raw(method == "HEAD", raw[..], resp_body_out);
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +274,8 @@ fn sign_cluster_auth(secret: const u8[:], method: const u8[:], path: const u8[:]
 
 fn verify_cluster_auth(secret: const u8[:], method: const u8[:], path: const u8[:],
                        body: const u8[:], got_hex: const u8[:]) -> bool {
-    if secret.len == 0 { return true; }
+    // Fail closed: cluster/Raft RPC endpoints MUST require a configured cluster_secret
+    if secret.len == 0 { return false; }
     if got_hex.len != 64 { return false; }
     var exp: u8[>..] = [];
     sign_cluster_auth(secret, method, path, body, exp);
@@ -288,8 +362,8 @@ fn remote_shard_delete(drive_root: const u8[:], secret: const u8[:],
 fn kms_wrap_dek(endpoint: const u8[:], token: const u8[:], key_name: const u8[:],
                 dek: const u8[:], wrapped_out: u8[>..]&) -> kboot_ddd::DomainError {
     wrapped_out.clear();
-    if endpoint.len == 0 || key_name.len == 0 || dek.len != 32 {
-        return kboot_ddd::err_infra("KMSUnavailable", "external KMS endpoint/key not configured");
+    if endpoint.len == 0 || !valid_kms_key_name(key_name) || has_crlf_or_nul(token) || dek.len != 32 {
+        return kboot_ddd::err_infra("KMSUnavailable", "external KMS endpoint/key not configured or invalid");
     }
     var b64_dek: u8[>..] = [];
     base64::encode(b64_dek, dek);
@@ -339,8 +413,8 @@ fn extract_kms_field(resp_body: const u8[:], field: const u8[:], out: u8[..1023]
 fn kms_unwrap_dek(endpoint: const u8[:], token: const u8[:], key_name: const u8[:],
                   wrapped_dek: const u8[:], dek_out: u8[>..]&) -> kboot_ddd::DomainError {
     dek_out.clear();
-    if endpoint.len == 0 || key_name.len == 0 || wrapped_dek.len == 0 {
-        return kboot_ddd::err_infra("KMSUnavailable", "external KMS endpoint/key not configured");
+    if endpoint.len == 0 || !valid_kms_key_name(key_name) || has_crlf_or_nul(token) || wrapped_dek.len == 0 {
+        return kboot_ddd::err_infra("KMSUnavailable", "external KMS endpoint/key not configured or invalid");
     }
     var req_json: u8[>..] = [];
     req_json.append("{\"ciphertext\":");
@@ -417,13 +491,32 @@ fn build_sigv4_headers(method: const u8[:], host_hdr: const u8[:], uri_path: con
            ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=", sig_hex[..], "\r\n");
 }
 
+fn uri_encode_s3_key(key: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let hex: const u8[:] = "0123456789ABCDEF";
+    for c in key {
+        let unres = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.' || c == '~' || c == '/';
+        if unres {
+            out.push(c);
+        } else {
+            out.push('%');
+            out.push(hex[((c as i64) >> 4) & 0xF]);
+            out.push(hex[(c as i64) & 0xF]);
+        }
+    }
+}
+
 fn s3_remote_put(endpoint: const u8[:], bucket: const u8[:], key: const u8[:],
                  region: const u8[:], ak: const u8[:], sk: const u8[:],
                  content_type: const u8[:], payload: const u8[:]) -> i32 {
+    var enc_key: u8[>..] = [];
+    uri_encode_s3_key(key, enc_key);
     var url: u8[>..] = [];
-    format(url, endpoint, "/", bucket, "/", key);
+    format(url, endpoint, "/", bucket, "/", enc_key[..]);
     var pu = ParsedUrl { .. };
-    if !parse_http_url(url[..], pu) { return -1; }
+    if !parse_http_url(url[..], pu) || is_ssrf_blocked_host(pu.host[..]) { return -1; }
     var host_hdr: u8[>..] = [];
     format(host_hdr, pu.host[..], ":", pu.port);
     var hdrs: u8[>..] = [];
@@ -435,10 +528,12 @@ fn s3_remote_put(endpoint: const u8[:], bucket: const u8[:], key: const u8[:],
 fn s3_remote_get(endpoint: const u8[:], bucket: const u8[:], key: const u8[:],
                  region: const u8[:], ak: const u8[:], sk: const u8[:],
                  body_out: u8[>..]&) -> i32 {
+    var enc_key: u8[>..] = [];
+    uri_encode_s3_key(key, enc_key);
     var url: u8[>..] = [];
-    format(url, endpoint, "/", bucket, "/", key);
+    format(url, endpoint, "/", bucket, "/", enc_key[..]);
     var pu = ParsedUrl { .. };
-    if !parse_http_url(url[..], pu) { return -1; }
+    if !parse_http_url(url[..], pu) || is_ssrf_blocked_host(pu.host[..]) { return -1; }
     var host_hdr: u8[>..] = [];
     format(host_hdr, pu.host[..], ":", pu.port);
     var hdrs: u8[>..] = [];
@@ -448,10 +543,12 @@ fn s3_remote_get(endpoint: const u8[:], bucket: const u8[:], key: const u8[:],
 
 fn s3_remote_delete(endpoint: const u8[:], bucket: const u8[:], key: const u8[:],
                     region: const u8[:], ak: const u8[:], sk: const u8[:]) -> i32 {
+    var enc_key: u8[>..] = [];
+    uri_encode_s3_key(key, enc_key);
     var url: u8[>..] = [];
-    format(url, endpoint, "/", bucket, "/", key);
+    format(url, endpoint, "/", bucket, "/", enc_key[..]);
     var pu = ParsedUrl { .. };
-    if !parse_http_url(url[..], pu) { return -1; }
+    if !parse_http_url(url[..], pu) || is_ssrf_blocked_host(pu.host[..]) { return -1; }
     var host_hdr: u8[>..] = [];
     format(host_hdr, pu.host[..], ":", pu.port);
     var hdrs: u8[>..] = [];
@@ -465,8 +562,17 @@ fn s3_remote_delete(endpoint: const u8[:], bucket: const u8[:], key: const u8[:]
 // ---------------------------------------------------------------------------
 
 fn deliver_webhook_json(url: const u8[:], payload_json: const u8[:]) -> i32 {
+    var pu = ParsedUrl { .. };
+    if !parse_http_url(url, pu) || is_ssrf_blocked_host(pu.host[..]) { return -1; }
     var resp: u8[>..] = [];
     return http_call("POST", url, "Content-Type: application/json\r\n", payload_json, 4000, resp);
+}
+
+async fn deliver_webhook_json_async(url: const u8[:], payload_json: const u8[:]) -> i32 {
+    var pu = ParsedUrl { .. };
+    if !parse_http_url(url, pu) || is_ssrf_blocked_host(pu.host[..]) { return -1; }
+    var resp: u8[>..] = [];
+    return await http_call_async("POST", url, "Content-Type: application/json\r\n", payload_json, 4000, resp);
 }
 
 fn site_sync_push(peer_endpoint: const u8[:], secret: const u8[:], bundle_json: const u8[:]) -> i32 {

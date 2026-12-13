@@ -28,7 +28,8 @@ let K512: u64[80] = [
 fn sha512(data: const u8[:]) -> u8[64] {
     var h: u64[8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
-    var msg = str(data); msg.push(128); while msg.len % 128 != 120 { msg.push(0); }
+    var msg = str(data); msg.push(128); while msg.len % 128 != 112 { msg.push(0); }
+    for _ in 8 { msg.push(0); }
     for j in 8 { msg.push(((data.len * 8) >> (8 * (7 - j))) as! u8); }
     for chunk in msg.len / 128 {
         var w: u64[80] = [0; 80]; for i in 128 { w[i / 8] = (w[i / 8] << 8) | msg[chunk * 128 + i]; }

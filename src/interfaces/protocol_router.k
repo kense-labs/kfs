@@ -536,12 +536,28 @@ fn handle_bucket_enterprise_sub(db: const kboot_orm::Db&, req: const kboot_http:
 // 5. WebDAV Gateway (`/dav`, `/dav/{bucket}`, `/dav/{bucket}/{key...}`)
 // ---------------------------------------------------------------------------
 
+// Shared IAM + Bucket-Policy authorization guard for WebDAV, Swift, Iceberg, and S3 Vectors
+fn authorize_proto(db: const kboot_orm::Db&, principal: const iam_ctx::AuthPrincipal&,
+                   action: const u8[:], bucket: const u8[:], key: const u8[:]) -> bool {
+    var bpol: u8[>..] = [];
+    var pab = bucket_ctx::PublicAccessBlock { .. };
+    if bucket.len > 0 {
+        var b = bucket_ctx::BucketAggregate { .. };
+        let found, qerr = bucket_service::qry_get_bucket(db, bucket, b);
+        if !kboot_ddd::is_err(qerr) && found {
+            bpol.append(b.policy_json[..]);
+            pab = b.pab;
+        }
+    }
+    return iam_ctx::authorize_s3(principal, action, bucket, key, bpol[..], pab);
+}
+
 fn check_basic_auth(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
                     req: const kboot_http::Request&, principal: const iam_ctx::AuthPrincipal&,
-                    actor_out: u8[>..]&) -> bool {
-    actor_out.clear();
+                    out_p: iam_ctx::AuthPrincipal&) -> bool {
+    out_p = iam_ctx::AuthPrincipal { .. };
     if principal.authenticated {
-        actor_out.append(principal.access_key[..]);
+        out_p = principal;
         return true;
     }
     let ah = trim(kboot_http::req_header(req, "Authorization"));
@@ -553,13 +569,25 @@ fn check_basic_auth(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
     let ak = dec[..col];
     let sk = dec[col + 1..];
     if ak == ectx.root_access_key[..] && kboot_auth::ct_eq(sk, ectx.root_secret_key[..]) {
-        actor_out.append(ak);
+        out_p = iam_ctx::AuthPrincipal {
+            authenticated: true,
+            is_root: true,
+            access_key: kboot_ddd::clip(ak, 63),
+            role: "admin",
+            ..
+        };
         return true;
     }
     var u = iam_ctx::IamUserAggregate { .. };
     let found, qerr = admin_service::qry_get_iam_user(db, ak, u);
     if !kboot_ddd::is_err(qerr) && found && u.enabled && kboot_auth::ct_eq(sk, u.secret_key[..]) {
-        actor_out.append(ak);
+        out_p = iam_ctx::AuthPrincipal {
+            authenticated: true,
+            is_root: false,
+            access_key: u.access_key,
+            role: u.role,
+            policy_json: u.policy_json,
+        };
         return true;
     }
     return false;
@@ -579,13 +607,14 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
         return true;
     }
 
-    var actor: u8[>..] = [];
-    if !check_basic_auth(ectx, db, req, principal, actor) {
+    var dav_p = iam_ctx::AuthPrincipal { .. };
+    if !check_basic_auth(ectx, db, req, principal, dav_p) {
         kboot_http::resp_set_header(resp, "WWW-Authenticate", "Basic realm=\"KFS WebDAV\"");
         kboot_http::resp_empty(resp, 401);
         return true;
     }
-    let corr = kboot_ddd::correlation_new("webdav", actor[..], path);
+    let actor = dav_p.access_key[..];
+    let corr = kboot_ddd::correlation_new("webdav", actor, path);
 
     let sub = if path.len <= 5 { "" } else { path[5..] };
     let sl = find(sub, "/");
@@ -593,6 +622,8 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
     let key = if sl < 0 { "" } else { sub[sl + 1..] };
 
     if m == "PROPFIND" {
+        let act: const u8[:] = if bucket.len == 0 { "s3:ListAllMyBuckets" } else { "s3:ListBucket" };
+        if !authorize_proto(db, dav_p, act, bucket, "") { kboot_http::resp_empty(resp, 403); return true; }
         var xml: u8[>..] = [];
         xml.append("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
         if bucket.len == 0 {
@@ -624,11 +655,13 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
     if m == "MKCOL" {
         if bucket.len == 0 { kboot_http::resp_empty(resp, 400); return true; }
         if key.len == 0 {
+            if !authorize_proto(db, dav_p, "s3:CreateBucket", bucket, "") { kboot_http::resp_empty(resp, 403); return true; }
             var b = bucket_ctx::BucketAggregate { .. };
-            let err = bucket_service::cmd_create_bucket(db, bucket, ectx.region[..], actor[..], false, corr, b);
+            let err = bucket_service::cmd_create_bucket(db, bucket, ectx.region[..], actor, false, corr, b);
             kboot_http::resp_empty(resp, if kboot_ddd::is_err(err) { 405 } else { 201 });
             return true;
         }
+        if !authorize_proto(db, dav_p, "s3:PutObject", bucket, key) { kboot_http::resp_empty(resp, 403); return true; }
         var dkey: u8[>..] = [];
         dkey.append(key);
         if !ends_with(dkey[..], "/") { dkey.push('/'); }
@@ -645,6 +678,7 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
     }
 
     if m == "PUT" {
+        if !authorize_proto(db, dav_p, "s3:PutObject", bucket, key) { kboot_http::resp_empty(resp, 403); return true; }
         let ct = kboot_http::req_header(req, "Content-Type");
         var opts = object_service::PutObjectOpts {
             content_type: kboot_ddd::clip(if ct.len > 0 { ct } else { "application/octet-stream" }, 127),
@@ -656,6 +690,7 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
         return true;
     }
     if m == "GET" || m == "HEAD" {
+        if !authorize_proto(db, dav_p, "s3:GetObject", bucket, key) { kboot_http::resp_empty(resp, 403); return true; }
         var obj = object_ctx::ObjectAggregate { .. };
         var pl: u8[>..] = [];
         var rmet = shard_store::ReadMetrics { .. };
@@ -667,6 +702,7 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
         return true;
     }
     if m == "DELETE" {
+        if !authorize_proto(db, dav_p, "s3:DeleteObject", bucket, key) { kboot_http::resp_empty(resp, 403); return true; }
         var dres = object_service::DeleteObjectResult { .. };
         let err = object_service::cmd_delete_object(db, ectx.pool, bucket, key, "", false, false, corr, dres);
         kboot_http::resp_empty(resp, if kboot_ddd::is_err(err) { 404 } else { 204 });
@@ -681,6 +717,17 @@ fn handle_webdav(ectx: const EnterpriseCtx&, db: const kboot_orm::Db&,
         if dsl <= 0 { kboot_http::resp_empty(resp, 400); return true; }
         let dbkt = dsub[..dsl];
         let dkey = dsub[dsl + 1..];
+        if !authorize_proto(db, dav_p, "s3:GetObject", bucket, key) ||
+           !authorize_proto(db, dav_p, "s3:PutObject", dbkt, dkey) ||
+           (m == "MOVE" && !authorize_proto(db, dav_p, "s3:DeleteObject", bucket, key)) {
+            kboot_http::resp_empty(resp, 403);
+            return true;
+        }
+        // Prevent self-MOVE from deleting the source object!
+        if m == "MOVE" && dbkt == bucket && dkey == key {
+            kboot_http::resp_empty(resp, 204);
+            return true;
+        }
         var opts = object_service::PutObjectOpts { .. };
         var obj = object_ctx::ObjectAggregate { .. };
         var no_tags: bucket_service::TagKV[>..] = [];
@@ -739,6 +786,25 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
         kboot_http::resp_empty(resp, 401);
         return true;
     }
+    // Reconstruct full IAM AuthPrincipal and verify non-root IAM user is still active/enabled!
+    var sw_p = iam_ctx::AuthPrincipal { .. };
+    if ak[..] == ectx.root_access_key[..] {
+        sw_p = iam_ctx::AuthPrincipal {
+            authenticated: true, is_root: true,
+            access_key: kboot_ddd::clip(ak[..], 63), role: "admin", ..
+        };
+    } else {
+        var u = iam_ctx::IamUserAggregate { .. };
+        let found, qerr = admin_service::qry_get_iam_user(db, ak[..], u);
+        if kboot_ddd::is_err(qerr) || !found || !u.enabled {
+            kboot_http::resp_empty(resp, 401);
+            return true;
+        }
+        sw_p = iam_ctx::AuthPrincipal {
+            authenticated: true, is_root: false,
+            access_key: u.access_key, role: u.role, policy_json: u.policy_json,
+        };
+    }
     let corr = kboot_ddd::correlation_new("swift", ak[..], path);
     let rest = path[10..];
     let s1 = find(rest, "/");
@@ -747,6 +813,7 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
     // Account level: /swift/v1/{account}
     if s1 < 0 || s1 + 1 == rest.len {
         if m == "GET" {
+            if !authorize_proto(db, sw_p, "s3:ListAllMyBuckets", "", "") { kboot_http::resp_empty(resp, 403); return true; }
             var bkts: bucket_ctx::BucketAggregate[>..] = [];
             let _ = bucket_service::qry_list_buckets(db, bkts);
             var out: u8[>..] = [];
@@ -765,12 +832,14 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
     // Container level: /swift/v1/{account}/{container}
     if obj_key.len == 0 {
         if m == "PUT" {
+            if !authorize_proto(db, sw_p, "s3:CreateBucket", container, "") { kboot_http::resp_empty(resp, 403); return true; }
             var b = bucket_ctx::BucketAggregate { .. };
             let err = bucket_service::cmd_create_bucket(db, container, ectx.region[..], ak[..], false, corr, b);
             kboot_http::resp_empty(resp, if kboot_ddd::is_err(err) { 202 } else { 201 });
             return true;
         }
         if m == "GET" {
+            if !authorize_proto(db, sw_p, "s3:ListBucket", container, "") { kboot_http::resp_empty(resp, 403); return true; }
             var lres = object_service::ListObjectsResult { .. };
             let err = object_service::qry_list_objects(db, container, "", "", "", 1000, lres);
             if kboot_ddd::is_err(err) { kboot_http::resp_empty(resp, 404); return true; }
@@ -780,6 +849,7 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
             return true;
         }
         if m == "DELETE" {
+            if !authorize_proto(db, sw_p, "s3:DeleteBucket", container, "") { kboot_http::resp_empty(resp, 403); return true; }
             let err = bucket_service::cmd_delete_bucket(db, container, corr);
             kboot_http::resp_empty(resp, if kboot_ddd::is_err(err) { 409 } else { 204 });
             return true;
@@ -790,6 +860,7 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
 
     // Object level: /swift/v1/{account}/{container}/{object}
     if m == "PUT" {
+        if !authorize_proto(db, sw_p, "s3:PutObject", container, obj_key) { kboot_http::resp_empty(resp, 403); return true; }
         let ct = kboot_http::req_header(req, "Content-Type");
         var opts = object_service::PutObjectOpts {
             content_type: kboot_ddd::clip(if ct.len > 0 { ct } else { "application/octet-stream" }, 127),
@@ -803,6 +874,7 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
         return true;
     }
     if m == "GET" || m == "HEAD" {
+        if !authorize_proto(db, sw_p, "s3:GetObject", container, obj_key) { kboot_http::resp_empty(resp, 403); return true; }
         var obj = object_ctx::ObjectAggregate { .. };
         var pl: u8[>..] = [];
         var rmet = shard_store::ReadMetrics { .. };
@@ -813,6 +885,7 @@ fn handle_keystone_and_swift(ectx: const EnterpriseCtx&, db: const kboot_orm::Db
         return true;
     }
     if m == "DELETE" {
+        if !authorize_proto(db, sw_p, "s3:DeleteObject", container, obj_key) { kboot_http::resp_empty(resp, 403); return true; }
         var dres = object_service::DeleteObjectResult { .. };
         let err = object_service::cmd_delete_object(db, ectx.pool, container, obj_key, "", false, false, corr, dres);
         kboot_http::resp_empty(resp, if kboot_ddd::is_err(err) { 404 } else { 204 });
@@ -830,11 +903,14 @@ fn handle_iceberg(db: const kboot_orm::Db&, req: const kboot_http::Request&,
                   resp: kboot_http::Response&, principal: const iam_ctx::AuthPrincipal&) -> bool {
     let path = req.path[..];
     if !starts_with(path, "/iceberg/v1/") { return false; }
-    if !principal.authenticated {
-        kboot_http::resp_json(resp, 403, "{\"error\":{\"message\":\"Authentication required\",\"type\":\"ForbiddenException\",\"code\":403}}");
+    let m = req.method[..];
+    let ice_act: const u8[:] = if m == "GET" { "s3:GetObject" }
+        else if m == "DELETE" { "s3:DeleteObject" }
+        else { "s3:PutObject" };
+    if !principal.authenticated || !authorize_proto(db, principal, ice_act, "iceberg", path) {
+        kboot_http::resp_json(resp, 403, "{\"error\":{\"message\":\"Access denied\",\"type\":\"ForbiddenException\",\"code\":403}}");
         return true;
     }
-    let m = req.method[..];
     if m == "GET" && path == "/iceberg/v1/config" {
         kboot_http::resp_json(resp, 200, "{\"defaults\":{\"warehouse\":\"s3://iceberg-warehouse\"},\"overrides\":{}}");
         return true;
@@ -937,7 +1013,12 @@ fn handle_vectors(db: const kboot_orm::Db&, req: const kboot_http::Request&,
                   resp: kboot_http::Response&, principal: const iam_ctx::AuthPrincipal&) -> bool {
     let path = req.path[..];
     if !starts_with(path, "/vectors/v1/") { return false; }
-    if !principal.authenticated {
+    let vec_act: const u8[:] = if path == "/vectors/v1/ListVectorBuckets" { "s3:ListAllMyBuckets" }
+        else if path == "/vectors/v1/QueryVectors" { "s3:GetObject" }
+        else if path == "/vectors/v1/DeleteVectors" { "s3:DeleteObject" }
+        else if path == "/vectors/v1/CreateVectorBucket" { "s3:CreateBucket" }
+        else { "s3:PutObject" };
+    if !principal.authenticated || !authorize_proto(db, principal, vec_act, "vectors", path) {
         kboot_http::resp_json(resp, 403, "{\"error\":\"AccessDenied\"}");
         return true;
     }

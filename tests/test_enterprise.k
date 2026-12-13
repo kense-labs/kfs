@@ -188,7 +188,7 @@ fn test_oidc_sts_keystone_and_kms_envelope() {
 
     // SSE-KMS Envelope encrypt/decrypt + tamper rejection
     var dek: u8[32] = [0; 32];
-    sse_cipher::generate_dek(dek);
+    assert(sse_cipher::generate_dek(dek));
     let wrapped = "vault:v1:opaque-wrapped-dek-bytes";
     var env: u8[>..] = [];
     assert(!kboot_ddd::is_err(sse_cipher::encrypt_sse_kms(dek[..], wrapped, "secret-payload-kms", env)));

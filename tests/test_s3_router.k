@@ -78,6 +78,11 @@ fn test_s3_router_end_to_end() {
     kboot_http::resp_reset(resp);
     init_req(req, "GET", "/kfs/console", "");
     s3_router::dispatch(ctx, db, req, resp, stats);
+    assert(resp.status == 403);
+    kboot_http::resp_reset(resp);
+    init_req(req, "GET", "/kfs/console", "");
+    req.headers.push(kboot_http::HeaderKV { name: "Authorization", value: "Bearer kfsadmin123" });
+    s3_router::dispatch(ctx, db, req, resp, stats);
     assert(resp.status == 200 && find(resp.body[..], "RS(2+2)") >= 0);
 
     // 2. Unauthenticated CreateBucket denied 403

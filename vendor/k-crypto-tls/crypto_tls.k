@@ -31,7 +31,8 @@ let K512: u64[80] = [
 fn sha512(data: const u8[:]) -> u8[64] {
     var h: u64[8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
-    var msg = str(data); msg.push(128); while msg.len % 128 != 120 { msg.push(0); }
+    var msg = str(data); msg.push(128); while msg.len % 128 != 112 { msg.push(0); }
+    for _ in 8 { msg.push(0); }
     for j in 8 { msg.push(((data.len * 8) >> (8 * (7 - j))) as! u8); }
     for chunk in msg.len / 128 {
         var w: u64[80] = [0; 80]; for i in 128 { w[i / 8] = (w[i / 8] << 8) | msg[chunk * 128 + i]; }
@@ -718,8 +719,36 @@ fn send(fd: i64, channel: Channel&, data: const u8[:]) -> bool {
 }
 fn receive(fd: i64, channel: Channel&, data: u8[>..]&) -> bool {
     var packet: u8[>..] = [];
-    if !channel.rx.live || !receive_record(fd, packet) || !read(channel.rx, packet, data) { reset(channel); return false; }
-    return true;
+    for _ in 32 {
+        if !channel.rx.live { return false; }
+        if !receive_record(fd, packet) { reset(channel); return false; }
+        if packet[0] == 20 { continue; } // ChangeCipherSpec
+        if packet[0] == 21 { reset(channel); return false; }
+        if packet[0] != 23 || packet.len < 22 || big(packet, 3, 2) != packet.len - 5 { reset(channel); return false; }
+        if channel.rx.seq == 0xffffffffffffffff { reset(channel); return false; }
+        var nonce = channel.rx.iv;
+        for j in 8 { nonce[11 - j] ^= (channel.rx.seq >> (8 * j)) as! u8; }
+        var clear: u8[>..] = [];
+        if !open_message(channel.rx.key, nonce, packet[..5], packet[5..], clear) { reset(channel); return false; }
+        var n = clear.len;
+        while n > 0 && clear[n - 1] == 0 { n -= 1; }
+        if n == 0 || n > 16385 { reset(channel); return false; }
+        let kind = clear[n - 1];
+        channel.rx.seq += 1;
+        if kind == 23 {
+            data.append(clear[..n - 1]);
+            return true;
+        }
+        if kind == 22 {
+            // Reject unsupported KeyUpdate (24) cleanly instead of silently desyncing AEAD traffic keys
+            if n > 1 && clear[0] == 24 { reset(channel); return false; }
+            continue;
+        }
+        reset(channel);
+        return false;
+    }
+    reset(channel);
+    return false;
 }
 fn shutdown(fd: i64, channel: Channel&) -> bool {
     var packet: u8[>..] = [];
@@ -1037,6 +1066,25 @@ fn x509_parse_p256(der: const u8[:], tbs_start: i64&, tbs_end: i64&,
     return true;
 }
 
+fn now_yyyymmddhhmmss() -> i64 {
+    let sec = time_ns() / 1000000000;
+    let z = (sec / 86400) + 719468;
+    let rem = sec % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + (if mp < 10 { 3 } else { -9 });
+    let y = y0 + (if m <= 2 { 1 } else { 0 });
+    return y * 10000000000 + m * 100000000 + d * 1000000 + hh * 10000 + mm * 100 + ss;
+}
+
 fn x509_verify_signed_by_ca(leaf_der: const u8[:], ca_der: const u8[:],
                             leaf_pub_out: u8[>..]&, cn_out: u8[>..]&, org_out: u8[>..]&) -> bool {
     var ca_t0: i64 = 0; var ca_t1: i64 = 0;
@@ -1047,6 +1095,10 @@ fn x509_verify_signed_by_ca(leaf_der: const u8[:], ca_der: const u8[:],
     var lf_t0: i64 = 0; var lf_t1: i64 = 0;
     var lf_sig: u8[>..] = []; var lf_ser: u8[>..] = [];
     if !x509_parse_p256(leaf_der, lf_t0, lf_t1, lf_sig, leaf_pub_out, lf_ser, cn_out, org_out) { return false; }
+    // Verify CA BasicConstraints, validity window (notBefore..notAfter), and signature
+    let now_utc = now_yyyymmddhhmmss();
+    var ca_cert = crypto_x509::Certificate { .. };
+    if !crypto_x509::p256_cert(ca_der, now_utc, true, "", ca_cert) { return false; }
     return ecdsa_verify_p256(ca_pub[..], leaf_der[lf_t0..lf_t1], lf_sig[..]);
 }
 
@@ -1104,7 +1156,11 @@ async fn receive_app_async(fd: i64, channel: Channel&, out: u8[>..]&, timeout_ms
             out.append(clear[..n - 1]);
             return true;
         }
-        if kind == 22 { continue; } // Post-handshake message (e.g. KeyUpdate/NewSessionTicket)
+        if kind == 22 {
+            // Reject unsupported KeyUpdate (24) cleanly instead of silently desyncing AEAD traffic keys
+            if n > 1 && clear[0] == 24 { reset(channel); return false; }
+            continue;
+        }
         if kind == 21 { reset(channel); return false; } // Encrypted close_notify / alert
         reset(channel);
         return false;
@@ -1210,15 +1266,22 @@ async fn tls13_server_handshake_async(fd: i64, srv_cert_der: const u8[:], srv_se
     reset(ch);
     if srv_cert_der.len < 64 || srv_sec1_key.len != 121 { return false; }
 
+    let hs_deadline_ns = clock_ns() + (timeout_ms as i64) * 1000000;
     var rec: u8[>..] = [];
     if !(await receive_record_async(fd, rec, timeout_ms)) || rec[0] != 22 { return false; }
     var ch_msg: u8[>..] = [];
     ch_msg.append(rec[5..]);
     if ch_msg.len < 4 || ch_msg[0] != 1 { return false; }
     let ch_total = 4 + big(ch_msg, 1, 3);
+    if ch_total > 16384 { return false; }
+    var ch_recs: i64 = 1;
     while ch_msg.len < ch_total {
-        if !(await receive_record_async(fd, rec, timeout_ms)) || rec[0] != 22 { return false; }
+        if ch_recs >= 8 || clock_ns() > hs_deadline_ns { return false; }
+        let rem_ms = ((hs_deadline_ns - clock_ns()) / 1000000) as! i32;
+        if rem_ms <= 0 { return false; }
+        if !(await receive_record_async(fd, rec, rem_ms)) || rec[0] != 22 { return false; }
         ch_msg.append(rec[5..]);
+        ch_recs += 1;
     }
     if ch_msg.len != ch_total { return false; }
 
@@ -1542,13 +1605,14 @@ fn tls13_client_handshake_mtls(fd: i64, host: const u8[:], ca_cert_der: const u8
                 let clen = big(msg, elen_off, 3);
                 if elen_off + 3 + clen > msg.len { return false; }
                 let srv_der = msg[elen_off + 3..elen_off + 3 + clen];
-                var scn: u8[>..] = []; var sorg: u8[>..] = [];
-                if ca_cert_der.len > 0 {
-                    if !x509_verify_signed_by_ca(srv_der, ca_cert_der, srv_cert_pub, scn, sorg) { return false; }
-                } else {
-                    var t0: i64 = 0; var t1: i64 = 0; var s1: u8[>..] = []; var s2: u8[>..] = [];
-                    if !x509_parse_p256(srv_der, t0, t1, s1, srv_cert_pub, s2, scn, sorg) { return false; }
+                // Fail closed when no trust anchor CA is configured; strictly validate chain, expiry, constraints & SAN/host
+                if ca_cert_der.len == 0 { return false; }
+                var pub65: u8[65] = [0; 65];
+                if !crypto_x509::validate_p256(srv_der, "", ca_cert_der, host, now_yyyymmddhhmmss(), pub65[..]) {
+                    return false;
                 }
+                srv_cert_pub.clear();
+                srv_cert_pub.append(pub65[..]);
                 transcript.append(msg);
                 got_cert = true;
             } else if !got_cv {
