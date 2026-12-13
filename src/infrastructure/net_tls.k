@@ -10,6 +10,7 @@ import os;
 import net;
 import base64;
 import kboot_ddd;
+import kboot_auth;
 import kboot_http;
 import kboot_orm;
 import crypto_tls;
@@ -188,6 +189,21 @@ fn build_x509_p256(subj_cn: const u8[:], issuer_cn: const u8[:],
     let oid_ku: u8[3]  = [0x55, 0x1d, 0x0f];
     let oid_eku: u8[3] = [0x55, 0x1d, 0x25];
     let oid_san: u8[3] = [0x55, 0x1d, 0x11];
+    let oid_ski: u8[3] = [0x55, 0x1d, 0x0e];
+    let oid_aki: u8[3] = [0x55, 0x1d, 0x23];
+
+    // RFC 5280 §4.2.1.1/4.2.1.2 SKI & AKI (required by OpenSSL 3.5 / Python 3.14 VERIFY_X509_STRICT)
+    let subj_hash = kboot_auth::sha256(subj_pub65);
+    var ski_val: u8[>..] = [];
+    der_wrap(0x04, subj_hash[..20], ski_val);
+    der_ext(oid_ski[..], false, ski_val[..], exts_body);
+
+    let iss_hash = kboot_auth::sha256(signer_sec1[56..121]);
+    var aki_inner: u8[>..] = [];
+    der_wrap(0x80, iss_hash[..20], aki_inner);
+    var aki_val: u8[>..] = [];
+    der_wrap(0x30, aki_inner[..], aki_val);
+    der_ext(oid_aki[..], false, aki_val[..], exts_body);
 
     if is_ca {
         let bc_ca: u8[5] = [0x30, 0x03, 0x01, 0x01, 0xff];

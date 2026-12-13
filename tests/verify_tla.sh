@@ -16,12 +16,15 @@ SPECS=(
     ObjectLockWORM
     EncryptionEnvelopeAndKeyRotation
     BucketQuotaAndDeleteSafety
+    DistributedShardAndPoolDecommission
+    ReplicationAndEventOutbox
+    StsSessionAndKmsEnvelope
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kfs-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KFS Formal Verification Suite (6 TLA+ Specs / 21 Invariants, sync=$BASE_REF) ==="
+echo "=== KFS Formal Verification Suite (9 TLA+ Specs / 31 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -104,13 +107,43 @@ INVARIANT NonEmptyBucketNeverDeleted
 INVARIANT QuotaLedgerMatchesLiveBytes
 CFG
 
+cat > "$TMP_CFGS/DistributedShardAndPoolDecommission.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Pools = {p1, p2, p3}
+    Objects = {o1, o2, o3}
+    InitPool = p1
+INVARIANT AlwaysAtLeastOneActivePool
+INVARIANT RetiredPoolHasNoObjects
+INVARIANT LiveObjectAlwaysOnValidPool
+INVARIANT MigrationNeverLosesData
+CFG
+
+cat > "$TMP_CFGS/ReplicationAndEventOutbox.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    MaxSeq = 5
+INVARIANT TargetNeverExceedsSourceSeq
+INVARIANT DeletedObjectNeverResurrected
+INVARIANT OutboxMatchesMutationsAndNeverOverDelivers
+CFG
+
+cat > "$TMP_CFGS/StsSessionAndKmsEnvelope.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    MaxTime = 5
+INVARIANT ExpiredOrRevokedStsNeverAuthenticates
+INVARIANT KmsUnreachableFailsClosed
+INVARIANT TamperedKmsEnvelopeFailsClosed
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 21 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 31 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -201,9 +234,49 @@ run_mutant "BucketQuotaAndDeleteSafety / QuotaLedgerMatchesLiveBytes" \
     specs/tla/BucketQuotaAndDeleteSafety.tla specs/tla/BucketQuotaAndDeleteSafety.cfg 55 \
     "usedBytes' = usedBytes - objSize[k]" "usedBytes' = usedBytes"
 
+run_mutant "DistributedShardAndPoolDecommission / AlwaysAtLeastOneActivePool" \
+    specs/tla/DistributedShardAndPoolDecommission.tla specs/tla/DistributedShardAndPoolDecommission.cfg 49 \
+    'Cardinality(ActivePools \ {p}) >= 1' 'TRUE'
+
+run_mutant "DistributedShardAndPoolDecommission / RetiredPoolHasNoObjects" \
+    specs/tla/DistributedShardAndPoolDecommission.tla specs/tla/DistributedShardAndPoolDecommission.cfg 65 \
+    'ObjectsOn(p) = {}' 'TRUE'
+
+run_mutant "DistributedShardAndPoolDecommission / LiveObjectAlwaysOnValidPool" \
+    specs/tla/DistributedShardAndPoolDecommission.tla specs/tla/DistributedShardAndPoolDecommission.cfg 41 \
+    'poolStatus[p] = "Active"' 'poolStatus[p] \in {"Active", "Absent"}'
+
+run_mutant "DistributedShardAndPoolDecommission / MigrationNeverLosesData" \
+    specs/tla/DistributedShardAndPoolDecommission.tla specs/tla/DistributedShardAndPoolDecommission.cfg 59 \
+    "objPool' = [objPool EXCEPT ![o] = dst]" 'objPool'\'' = [objPool EXCEPT ![o] = "NONE"]'
+
+run_mutant "ReplicationAndEventOutbox / TargetNeverExceedsSourceSeq" \
+    specs/tla/ReplicationAndEventOutbox.tla specs/tla/ReplicationAndEventOutbox.cfg 59 \
+    "tgtSeq' = srcSeq" "tgtSeq' = srcSeq + 1"
+
+run_mutant "ReplicationAndEventOutbox / DeletedObjectNeverResurrected" \
+    specs/tla/ReplicationAndEventOutbox.tla specs/tla/ReplicationAndEventOutbox.cfg 60 \
+    "tgtState' = srcState" 'tgtState'\'' = "LIVE"'
+
+run_mutant "ReplicationAndEventOutbox / OutboxMatchesMutationsAndNeverOverDelivers" \
+    specs/tla/ReplicationAndEventOutbox.tla specs/tla/ReplicationAndEventOutbox.cfg 42 \
+    "outboxTotal' = outboxTotal + 1" "outboxTotal' = outboxTotal"
+
+run_mutant "StsSessionAndKmsEnvelope / ExpiredOrRevokedStsNeverAuthenticates" \
+    specs/tla/StsSessionAndKmsEnvelope.tla specs/tla/StsSessionAndKmsEnvelope.cfg 69 \
+    'IF stsIssued /\ ~stsRevoked /\ nowTime <= stsExpiresAt' 'IF TRUE'
+
+run_mutant "StsSessionAndKmsEnvelope / KmsUnreachableFailsClosed" \
+    specs/tla/StsSessionAndKmsEnvelope.tla specs/tla/StsSessionAndKmsEnvelope.cfg 99 \
+    'IF kmsOnline /\ ~kmsTampered' 'IF ~kmsTampered'
+
+run_mutant "StsSessionAndKmsEnvelope / TamperedKmsEnvelopeFailsClosed" \
+    specs/tla/StsSessionAndKmsEnvelope.tla specs/tla/StsSessionAndKmsEnvelope.cfg 99 \
+    'IF kmsOnline /\ ~kmsTampered' 'IF kmsOnline'
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 6 TLA+ SPECS / 21 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 21/21 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 9 TLA+ SPECS / 31 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 31/31 MUTANTS + 0 ESCAPE HATCHES) ==="

@@ -85,10 +85,15 @@ def bench_loop(port: int, n: int, fn):
 
 
 def main():
+    import argparse
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    kfs_bin = os.path.join(root, "build", "kfs")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=os.path.join(root, "build", "kfs"))
+    ap.add_argument("--out", default=os.path.join(root, "tests", "bench_kfs.json"))
+    args = ap.parse_args()
+    kfs_bin = args.bin
     if not os.path.exists(kfs_bin):
-        print("FATAL: build/kfs not found", file=sys.stderr)
+        print(f"FATAL: {kfs_bin} not found", file=sys.stderr)
         sys.exit(1)
 
     bin_bytes = os.path.getsize(kfs_bin)
@@ -215,8 +220,7 @@ def main():
             "concurrent_4t_get_4k": conc_get,
         }
         print(json.dumps(report, indent=2))
-        out_path = os.path.join(root, "tests", "bench_kfs.json")
-        with open(out_path, "w") as f:
+        with open(args.out, "w") as f:
             json.dump(report, f, indent=2)
     finally:
         proc.terminate()

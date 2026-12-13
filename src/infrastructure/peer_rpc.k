@@ -333,13 +333,8 @@ fn build_sigv4_headers(method: const u8[:], host_hdr: const u8[:], uri_path: con
                        body: const u8[:], content_type: const u8[:], hdrs_out: u8[>..]&) {
     hdrs_out.clear();
     let now_s = kboot_ddd::now_sec();
-    var iso: u8[>..] = [];
-    crypto_hash::format_iso8601(now_s, iso);
-    // Convert 2026-12-13T14:30:00Z -> 20261213T143000Z & date 20261213
     var amz_date: u8[>..] = [];
-    for c in iso[..] {
-        if c != '-' && c != ':' { amz_date.push(c); }
-    }
+    crypto_hash::format_amz_date(now_s, amz_date);
     let date_stamp = if amz_date.len >= 8 { amz_date[..8] } else { "20260101" };
 
     var payload_sha: u8[>..] = [];

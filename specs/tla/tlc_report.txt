@@ -1,5 +1,4 @@
-PATH="/opt/homebrew/opt/openjdk/bin:$PATH" DMOKA_TLA_SCRIPTS="/Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts" bash tests/verify_tla.sh
-=== KFS Formal Verification Suite (6 TLA+ Specs / 21 Invariants, sync=4e8e6784f01e) ===
+=== KFS Formal Verification Suite (9 TLA+ Specs / 31 Invariants, base=4e8e6784f01e) ===
 
 --- [1/5] Code Anchor Verification (anchors.sh) ---
 [ErasureQuorumAndHeal]
@@ -13,6 +12,12 @@ ANCHORS OK
 [EncryptionEnvelopeAndKeyRotation]
 ANCHORS OK
 [BucketQuotaAndDeleteSafety]
+ANCHORS OK
+[DistributedShardAndPoolDecommission]
+ANCHORS OK
+[ReplicationAndEventOutbox]
+ANCHORS OK
+[StsSessionAndKmsEnvelope]
 ANCHORS OK
 
 --- [2/5] Exhaustive TLC Verification (Base Size) ---
@@ -40,7 +45,7 @@ reason: 50 distinct states, every action enabled, checks hold: CompleteAndAbortM
 [ObjectLockWORM — base]
 checks: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
 deadlock check: on
-states: 434 generated, 90 distinct, 0 left on queue, depth 8
+states: 434 generated, 90 distinct, 0 left on queue, depth 7
 actions (times enabled): AttemptDelete=42 Done=9 SetLegalHold=64 TickClock=63 UpdateRetention=252
 VERDICT: PASS
 reason: 90 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
@@ -58,6 +63,27 @@ states: 328 generated, 71 distinct, 0 left on queue, depth 6
 actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=48 Done=26 FinishMpu=28 PutOrOverwriteObject=192 StartMpu=28
 VERDICT: PASS
 reason: 71 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
+[DistributedShardAndPoolDecommission — base]
+checks: AlwaysAtLeastOneActivePool RetiredPoolHasNoObjects LiveObjectAlwaysOnValidPool MigrationNeverLosesData
+deadlock check: on
+states: 127 generated, 39 distinct, 0 left on queue, depth 6
+actions (times enabled): Done=48 ExpandPool=4 MigrateObject=12 PutObjectOnPool=36 RetirePool=8 StartDecommission=18
+VERDICT: PASS
+reason: 39 distinct states, every action enabled, checks hold: AlwaysAtLeastOneActivePool RetiredPoolHasNoObjects LiveObjectAlwaysOnValidPool MigrationNeverLosesData
+[ReplicationAndEventOutbox — base]
+checks: TargetNeverExceedsSourceSeq DeletedObjectNeverResurrected OutboxMatchesMutationsAndNeverOverDelivers
+deadlock check: on
+states: 125 generated, 59 distinct, 0 left on queue, depth 9
+actions (times enabled): DeliverOutboxEvent=41 Done=5 ReplicateLatest=42 SourceDelete=13 SourcePut=23
+VERDICT: PASS
+reason: 59 distinct states, every action enabled, checks hold: TargetNeverExceedsSourceSeq DeletedObjectNeverResurrected OutboxMatchesMutationsAndNeverOverDelivers
+[StsSessionAndKmsEnvelope — base]
+checks: ExpiredOrRevokedStsNeverAuthenticates KmsUnreachableFailsClosed TamperedKmsEnvelopeFailsClosed
+deadlock check: on
+states: 1409 generated, 259 distinct, 0 left on queue, depth 9
+actions (times enabled): AdvanceClock=203 AuthenticateSts=259 DecryptKmsObject=185 Done=165 IssueStsSession=42 PutKmsObject=37 RevokeStsSession=147 TamperKmsEnvelope=111 ToggleKmsHealth=259
+VERDICT: PASS
+reason: 259 distinct states, every action enabled, checks hold: ExpiredOrRevokedStsNeverAuthenticates KmsUnreachableFailsClosed TamperedKmsEnvelopeFailsClosed
 
 --- [3/5] Exhaustive TLC Verification (+1 Larger Size) ---
 [ErasureQuorumAndHeal — +1 size]
@@ -90,8 +116,23 @@ states: 1004 generated, 170 distinct, 0 left on queue, depth 6
 actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=156 Done=64 FinishMpu=68 PutOrOverwriteObject=642 StartMpu=68
 VERDICT: PASS
 reason: 170 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
+[DistributedShardAndPoolDecommission — +1 size]
+states: 5352 generated, 917 distinct, 0 left on queue, depth 10
+actions (times enabled): Done=1914 ExpandPool=210 MigrateObject=846 PutObjectOnPool=1212 RetirePool=323 StartDecommission=846
+VERDICT: PASS
+reason: 917 distinct states, every action enabled, checks hold: AlwaysAtLeastOneActivePool RetiredPoolHasNoObjects LiveObjectAlwaysOnValidPool MigrationNeverLosesData
+[ReplicationAndEventOutbox — +1 size]
+states: 567 generated, 226 distinct, 0 left on queue, depth 12
+actions (times enabled): DeliverOutboxEvent=178 Done=9 ReplicateLatest=187 SourceDelete=68 SourcePut=124
+VERDICT: PASS
+reason: 226 distinct states, every action enabled, checks hold: TargetNeverExceedsSourceSeq DeletedObjectNeverResurrected OutboxMatchesMutationsAndNeverOverDelivers
+[StsSessionAndKmsEnvelope — +1 size]
+states: 3352 generated, 602 distinct, 0 left on queue, depth 11
+actions (times enabled): AdvanceClock=518 AuthenticateSts=602 DecryptKmsObject=430 Done=400 IssueStsSession=105 PutKmsObject=86 RevokeStsSession=350 TamperKmsEnvelope=258 ToggleKmsHealth=602
+VERDICT: PASS
+reason: 602 distinct states, every action enabled, checks hold: ExpiredOrRevokedStsNeverAuthenticates KmsUnreachableFailsClosed TamperedKmsEnvelopeFailsClosed
 
---- [4/5] Able-to-Fail Mutant Proofs (All 21 Invariants) ---
+--- [4/5] Able-to-Fail Mutant Proofs (All 31 Invariants) ---
 [ErasureQuorumAndHeal / CommittedObjectAlwaysReadable]
 mutated line 48: IN IF Cardinality(online) >= 1
 reason: Invariant CommittedObjectAlwaysReadable is violated.
@@ -197,8 +238,58 @@ mutated line 55: /\ usedBytes' = usedBytes
 reason: Invariant QuotaLedgerMatchesLiveBytes is violated.
 mutant: BucketQuotaAndDeleteSafety.tla:55 'usedBytes' = usedBytes - objSize[k]' -> 'usedBytes' = usedBytes' : VIOLATION
 ABLE TO FAIL
+[DistributedShardAndPoolDecommission / AlwaysAtLeastOneActivePool]
+mutated line 49: /\ TRUE
+reason: Invariant AlwaysAtLeastOneActivePool is violated.
+mutant: DistributedShardAndPoolDecommission.tla:49 'Cardinality(ActivePools \ {p}) >= 1' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[DistributedShardAndPoolDecommission / RetiredPoolHasNoObjects]
+mutated line 65: /\ TRUE
+reason: Invariant RetiredPoolHasNoObjects is violated.
+mutant: DistributedShardAndPoolDecommission.tla:65 'ObjectsOn(p) = {}' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[DistributedShardAndPoolDecommission / LiveObjectAlwaysOnValidPool]
+mutated line 41: /\ poolStatus[p] \in {"Active", "Absent"}
+reason: Invariant LiveObjectAlwaysOnValidPool is violated.
+mutant: DistributedShardAndPoolDecommission.tla:41 'poolStatus[p] = "Active"' -> 'poolStatus[p] \in {"Active", "Absent"}' : VIOLATION
+ABLE TO FAIL
+[DistributedShardAndPoolDecommission / MigrationNeverLosesData]
+mutated line 59: /\ objPool' = [objPool EXCEPT ![o] = "NONE"]
+reason: Invariant MigrationNeverLosesData is violated.
+mutant: DistributedShardAndPoolDecommission.tla:59 'objPool' = [objPool EXCEPT ![o] = dst]' -> 'objPool' = [objPool EXCEPT ![o] = "NONE"]' : VIOLATION
+ABLE TO FAIL
+[ReplicationAndEventOutbox / TargetNeverExceedsSourceSeq]
+mutated line 59: /\ tgtSeq' = srcSeq + 1
+reason: Invariant TargetNeverExceedsSourceSeq is violated.
+mutant: ReplicationAndEventOutbox.tla:59 'tgtSeq' = srcSeq' -> 'tgtSeq' = srcSeq + 1' : VIOLATION
+ABLE TO FAIL
+[ReplicationAndEventOutbox / DeletedObjectNeverResurrected]
+mutated line 60: /\ tgtState' = "LIVE"
+reason: Invariant DeletedObjectNeverResurrected is violated.
+mutant: ReplicationAndEventOutbox.tla:60 'tgtState' = srcState' -> 'tgtState' = "LIVE"' : VIOLATION
+ABLE TO FAIL
+[ReplicationAndEventOutbox / OutboxMatchesMutationsAndNeverOverDelivers]
+mutated line 42: /\ outboxTotal' = outboxTotal
+reason: Invariant OutboxMatchesMutationsAndNeverOverDelivers is violated.
+mutant: ReplicationAndEventOutbox.tla:42 'outboxTotal' = outboxTotal + 1' -> 'outboxTotal' = outboxTotal' : VIOLATION
+ABLE TO FAIL
+[StsSessionAndKmsEnvelope / ExpiredOrRevokedStsNeverAuthenticates]
+mutated line 69: /\ IF TRUE
+reason: Invariant ExpiredOrRevokedStsNeverAuthenticates is violated.
+mutant: StsSessionAndKmsEnvelope.tla:69 'IF stsIssued /\ ~stsRevoked /\ nowTime <= stsExpiresAt' -> 'IF TRUE' : VIOLATION
+ABLE TO FAIL
+[StsSessionAndKmsEnvelope / KmsUnreachableFailsClosed]
+mutated line 99: /\ IF ~kmsTampered
+reason: Invariant KmsUnreachableFailsClosed is violated.
+mutant: StsSessionAndKmsEnvelope.tla:99 'IF kmsOnline /\ ~kmsTampered' -> 'IF ~kmsTampered' : VIOLATION
+ABLE TO FAIL
+[StsSessionAndKmsEnvelope / TamperedKmsEnvelopeFailsClosed]
+mutated line 99: /\ IF kmsOnline
+reason: Invariant TamperedKmsEnvelopeFailsClosed is violated.
+mutant: StsSessionAndKmsEnvelope.tla:99 'IF kmsOnline /\ ~kmsTampered' -> 'IF kmsOnline' : VIOLATION
+ABLE TO FAIL
 
 --- [5/5] Escape-Hatch Audit (escape-hatches.sh 4e8e6784f01e) ---
 escape hatches: 0
 
-=== ALL 6 TLA+ SPECS / 21 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 21/21 MUTANTS + 0 ESCAPE HATCHES) ===
+=== ALL 9 TLA+ SPECS / 31 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 31/31 MUTANTS + 0 ESCAPE HATCHES) ===
