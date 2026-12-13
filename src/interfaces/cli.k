@@ -29,7 +29,7 @@ import src.application.enterprise_service;
 import src.application.raft_service;
 import src.interfaces.s3_router;
 
-let VERSION: const u8[:] = "v2.5.0-GA (100% Pure-K Enterprise Storage · Raft HA · Streaming Multipart · Full mTLS 1.3 · ES256 OIDC · 12 TLA+ Specs)";
+let VERSION: const u8[:] = "v2.6.0-GA (100% Pure-K Enterprise Storage · 542/542 RustFS s3-tests · Raft HA · Streaming Multipart · Full mTLS 1.3 · ES256 OIDC · 12 TLA+ Specs)";
 
 // Command indices
 let CMD_ROOT: i64             = 0;

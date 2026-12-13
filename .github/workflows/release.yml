@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v2.5.0)
+        description: Release tag (e.g. v2.6.0)
         type: string
-        default: v2.5.0
+        default: v2.6.0
       publish:
         description: Publish a GitHub Release for the tag
         type: boolean

@@ -56,12 +56,12 @@ mkdir -p build dist
 "$K" --version
 "$K" build main.k -O2 -o build/kfs
 
-# Preflight doctor + all 19 Pure-K unit/integration tests + live S3/TLS 1.3/Chaos E2E
+# Preflight doctor + all 24 Pure-K unit/integration tests + live S3/TLS 1.3/Chaos E2E
 ./build/kfs doctor
 "$K" test
 RUNS=1 KFS_BIN="$PWD/build/kfs" bash tests/run_live_s3_e2e.sh
 
-TAG="${RELEASE_TAG:-v2.5.0}"
+TAG="${RELEASE_TAG:-v2.6.0}"
 bundle="kfs-${TAG}-${PLATFORM}"
 mkdir -p "$work/$bundle"
 cp build/kfs README.md README.zh-CN.md ARCHITECTURE.md LICENSE "$work/$bundle/"

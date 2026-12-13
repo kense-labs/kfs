@@ -1,5 +1,5 @@
 KLOCK	1
-project	kfs	.	2.5.0	98e6e5182e74ed55444d5bd6a3364ca2582da2272603e1baea27346e0cd5662d
+project	kfs	.	2.6.0	ad9786d520af60f4e049c3e08a0ebf295336591c920d4a35d57d7fcb2ede6828
 path	kboot	../kboot/packages/kboot	0.6.0		f74b966725e892965d3ee8585fbe8fd264a7ef5426cb287e6258bab83a2ec459	
 path	kboot_ddd	../kboot/packages/kboot-ddd	0.5.0		9117a84f0b744d8939242993c4d16de9d44378e753710cc5c2c4307aab580748	
 path	kboot_config	../kboot/packages/kboot-config	0.5.0		5f894c5cce33f35ff91b7218fd808f7e247df461a5d7a8f6fe66510bcf43a4a7	
@@ -60,4 +60,4 @@ edge	15	4	run
 edge	15	10	run	
 edge	15	5	run	
 edge	15	6	run	
-checksum	44d2574a05b1a83c5295e8a2bdd99957812be66d1042e575df0b856c07696d24
+checksum	c9e0284df38cdb81bbcf92a5dcf513ea9188c620bfb1f2094a236774716f3f38
