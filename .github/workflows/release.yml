@@ -88,6 +88,7 @@ jobs:
           repository: kense-labs/kboot
           ref: v1.1.0
           path: kboot
+          submodules: recursive
           persist-credentials: false
       - name: Install SQLite3 headers (Linux)
         if: runner.os == 'Linux'

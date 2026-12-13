@@ -65,6 +65,7 @@ jobs:
           repository: kense-labs/kboot
           ref: v1.1.0
           path: kboot
+          submodules: recursive
       - name: Install SQLite3 headers
         run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends libsqlite3-dev
       - name: Build, run 19 Pure-K tests, and run live S3/TLS 1.3/Chaos E2E
