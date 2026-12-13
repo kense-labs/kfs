@@ -15,6 +15,7 @@ import kboot_ddd;
 import kboot_auth;
 import src.domain.erasure_ctx;
 import src.infrastructure.crypto_hash;
+import src.infrastructure.peer_rpc;
 
 let SHARD_MAGIC: const u8[:] = "KFS1";
 let SHARD_HDR_LEN: i64 = 72;
@@ -27,6 +28,11 @@ struct DrivePool {
     drives: DrivePath[32] = [DrivePath { .. }; 32],
     drive_count: i64 = 0,
     erasure: erasure_ctx::ErasureConfig = erasure_ctx::ErasureConfig { data_shards: 1, parity_shards: 0 },
+    cluster_secret: u8[..127] = "",
+}
+
+fn is_remote_drive(root: const u8[:]) -> bool {
+    return starts_with(root, "http://");
 }
 
 struct ReadMetrics {
@@ -110,9 +116,15 @@ fn pool_init_dirs(pool: const DrivePool&) -> i64 {
     var ok_cnt: i64 = 0;
     for i in pool.drive_count {
         let root = pool.drives[i].path[..];
-        let sdir = str(root, "/.kfs_shards");
-        if mkdir_p_local(sdir[..]) && is_dir(sdir[..]) {
-            ok_cnt += 1;
+        if is_remote_drive(root) {
+            if peer_rpc::remote_shard_ping(root, pool.cluster_secret[..]) {
+                ok_cnt += 1;
+            }
+        } else {
+            let sdir = str(root, "/.kfs_shards");
+            if mkdir_p_local(sdir[..]) && is_dir(sdir[..]) {
+                ok_cnt += 1;
+            }
         }
     }
     return ok_cnt;
@@ -122,7 +134,11 @@ fn pool_healthy_drive_count(pool: const DrivePool&) -> i64 {
     var cnt: i64 = 0;
     for i in pool.drive_count {
         let root = pool.drives[i].path[..];
-        if is_dir(root) {
+        if is_remote_drive(root) {
+            if peer_rpc::remote_shard_ping(root, pool.cluster_secret[..]) {
+                cnt += 1;
+            }
+        } else if is_dir(root) {
             cnt += 1;
         }
     }
@@ -208,30 +224,44 @@ fn verify_shard_frame(raw: const u8[:], expected_idx: i64, expected_k: i64, expe
     return kboot_auth::ct_eq(raw[40..72], calc_sha[..]);
 }
 
-// Write a single shard atomically to drive `s` (only if the drive root directory exists!).
-fn write_single_shard(drive_root: const u8[:], content_id: const u8[:], shard_idx: i64,
-                      cfg: const erasure_ctx::ErasureConfig&, orig_len: i64,
-                      shard_bytes: const u8[:]) -> bool {
+// Write a single shard atomically to local or remote peer drive `s`.
+fn write_single_shard_sec(drive_root: const u8[:], secret: const u8[:], content_id: const u8[:],
+                          shard_idx: i64, cfg: const erasure_ctx::ErasureConfig&, orig_len: i64,
+                          shard_bytes: const u8[:]) -> bool {
+    var framed: u8[>..] = [];
+    frame_shard(shard_idx, cfg, orig_len, shard_bytes, framed);
+    if is_remote_drive(drive_root) {
+        return peer_rpc::remote_shard_put(drive_root, secret, content_id, shard_idx, framed[..]);
+    }
     // Do NOT recreate a removed/unmounted drive root — a missing drive root simulates a failed disk!
     if !is_dir(drive_root) { return false; }
     var dir_p: u8[>..] = [];
     var file_p: u8[>..] = [];
     shard_file_path(drive_root, content_id, shard_idx, dir_p, file_p);
     if !mkdir_p_local(dir_p[..]) { return false; }
-    var framed: u8[>..] = [];
-    frame_shard(shard_idx, cfg, orig_len, shard_bytes, framed);
     return write_file_atomic(file_p[..], framed[..]);
 }
 
-// Delete all shard files belonging to `content_id` across all drives.
+fn write_single_shard(drive_root: const u8[:], content_id: const u8[:], shard_idx: i64,
+                      cfg: const erasure_ctx::ErasureConfig&, orig_len: i64,
+                      shard_bytes: const u8[:]) -> bool {
+    return write_single_shard_sec(drive_root, "", content_id, shard_idx, cfg, orig_len, shard_bytes);
+}
+
+// Delete all shard files belonging to `content_id` across all drives (local & remote).
 fn delete_content(pool: const DrivePool&, content_id: const u8[:], total_shards: i64) {
     if content_id.len == 0 { return; }
     let n = if total_shards <= pool.drive_count { total_shards } else { pool.drive_count };
     var dir_p: u8[>..] = [];
     var file_p: u8[>..] = [];
     for s in n {
-        shard_file_path(pool.drives[s].path[..], content_id, s, dir_p, file_p);
-        let _ = delete_file(file_p[..]);
+        let drive = pool.drives[s].path[..];
+        if is_remote_drive(drive) {
+            peer_rpc::remote_shard_delete(drive, pool.cluster_secret[..], content_id, s);
+        } else {
+            shard_file_path(drive, content_id, s, dir_p, file_p);
+            let _ = delete_file(file_p[..]);
+        }
     }
 }
 
@@ -254,7 +284,7 @@ fn put_content(pool: const DrivePool&, content_id: const u8[:],
     for s in n {
         let drive = pool.drives[s].path[..];
         let slice = if slen == 0 { "" } else { shards_flat[s * slen..(s + 1) * slen] };
-        if write_single_shard(drive, content_id, s, cfg, payload.len, slice) {
+        if write_single_shard_sec(drive, pool.cluster_secret[..], content_id, s, cfg, payload.len, slice) {
             written += 1;
         }
     }
@@ -294,12 +324,21 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
 
     for s in n {
         let drive = pool.drives[s].path[..];
-        shard_file_path(drive, content_id, s, dir_p, file_p);
         raw.clear();
-        if !is_dir(drive) || !file_exists(file_p[..]) || !read_file(file_p[..], raw) {
-            metrics.missing_detected += 1;
-            present[s] = false;
-            continue;
+        if is_remote_drive(drive) {
+            let rc = peer_rpc::remote_shard_get(drive, pool.cluster_secret[..], content_id, s, raw);
+            if rc != 1 {
+                metrics.missing_detected += 1;
+                present[s] = false;
+                continue;
+            }
+        } else {
+            shard_file_path(drive, content_id, s, dir_p, file_p);
+            if !is_dir(drive) || !file_exists(file_p[..]) || !read_file(file_p[..], raw) {
+                metrics.missing_detected += 1;
+                present[s] = false;
+                continue;
+            }
         }
         if !verify_shard_frame(raw[..], s, erasure_k, erasure_m, orig_len, slen) {
             metrics.bitrot_detected += 1;
@@ -321,14 +360,14 @@ fn get_content(pool: const DrivePool&, content_id: const u8[:],
     let derr = erasure_ctx::rs_decode_and_repair(cfg, orig_len, slen, present[..n], shards_flat, payload_out);
     if kboot_ddd::is_err(derr) { return derr; }
 
-    // Inline read-repair: rewrite any missing or bitrot-corrupted shard to online drives
+    // Inline read-repair: rewrite any missing or bitrot-corrupted shard to online local or remote drives
     if auto_repair && healthy_cnt < n {
         for s in n {
             if !present[s] {
                 let drive = pool.drives[s].path[..];
-                if is_dir(drive) {
-                    let slice = shards_flat[s * slen..(s + 1) * slen];
-                    if write_single_shard(drive, content_id, s, cfg, orig_len, slice) {
+                let slice = shards_flat[s * slen..(s + 1) * slen];
+                if is_remote_drive(drive) || is_dir(drive) {
+                    if write_single_shard_sec(drive, pool.cluster_secret[..], content_id, s, cfg, orig_len, slice) {
                         metrics.repaired_shards += 1;
                     }
                 }

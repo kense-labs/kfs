@@ -146,6 +146,150 @@ CREATE TABLE IF NOT EXISTS kfs_iam_users (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kfs_pools (
+    pool_id TEXT PRIMARY KEY,
+    drives_csv TEXT NOT NULL,
+    parity INTEGER NOT NULL DEFAULT -1,
+    status TEXT NOT NULL DEFAULT 'Active',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_object_ext (
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    pool_id TEXT NOT NULL DEFAULT 'pool-0',
+    tier_name TEXT NOT NULL DEFAULT '',
+    tier_key TEXT NOT NULL DEFAULT '',
+    compressed INTEGER NOT NULL DEFAULT 0,
+    kms_key_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(bucket, obj_key, version_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kfs_objext_pool ON kfs_object_ext(pool_id);
+
+CREATE TABLE IF NOT EXISTS kfs_notifications (
+    bucket TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    event_pattern TEXT NOT NULL,
+    prefix TEXT NOT NULL DEFAULT '',
+    suffix TEXT NOT NULL DEFAULT '',
+    webhook_url TEXT NOT NULL,
+    PRIMARY KEY(bucket, rule_id)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_event_outbox (
+    id TEXT PRIMARY KEY,
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    webhook_url TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'Pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_http_status INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_replication_rules (
+    bucket TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    prefix TEXT NOT NULL DEFAULT '',
+    target_endpoint TEXT NOT NULL,
+    target_bucket TEXT NOT NULL,
+    target_ak TEXT NOT NULL,
+    target_sk TEXT NOT NULL,
+    target_region TEXT NOT NULL DEFAULT 'us-east-1',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(bucket, rule_id)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_replication_ledger (
+    bucket TEXT NOT NULL,
+    obj_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    target_seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(bucket, obj_key, version_id, rule_id)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_tiers (
+    tier_name TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL,
+    remote_bucket TEXT NOT NULL,
+    access_key TEXT NOT NULL,
+    secret_key TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT 'us-east-1',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_sts_sessions (
+    access_key TEXT PRIMARY KEY,
+    secret_key TEXT NOT NULL,
+    session_token TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL DEFAULT 'user',
+    policy_json TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    expires_at_sec INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_swift_tokens (
+    token TEXT PRIMARY KEY,
+    access_key TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    project TEXT NOT NULL DEFAULT 'default',
+    expires_at_sec INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_iceberg_namespaces (
+    namespace TEXT PRIMARY KEY,
+    properties_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_iceberg_tables (
+    namespace TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    location TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    schema_json TEXT NOT NULL DEFAULT '{}',
+    current_snapshot_id INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(namespace, table_name)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_vector_buckets (
+    name TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kfs_vector_indexes (
+    bucket TEXT NOT NULL,
+    index_name TEXT NOT NULL,
+    dimension INTEGER NOT NULL,
+    metric TEXT NOT NULL DEFAULT 'cosine',
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(bucket, index_name)
+);
+
+CREATE TABLE IF NOT EXISTS kfs_vectors (
+    bucket TEXT NOT NULL,
+    index_name TEXT NOT NULL,
+    vec_key TEXT NOT NULL,
+    vec_csv TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(bucket, index_name, vec_key)
+);
 """;
     return kboot_orm::db_exec(db, ddl);
 }

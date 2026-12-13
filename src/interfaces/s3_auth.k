@@ -14,6 +14,7 @@ import src.domain.bucket_ctx;
 import src.domain.iam_ctx;
 import src.infrastructure.crypto_hash;
 import src.application.admin_service;
+import src.application.enterprise_service;
 
 struct AuthResult {
     ok: bool = false,
@@ -95,6 +96,47 @@ fn authenticate_request(db: const kboot_orm::Db&, req: const kboot_http::Request
                 access_key: parsed.access_key,
                 role: "admin",
                 ..
+            },
+            ..
+        };
+    }
+
+    // Check temporary STS credentials if X-Amz-Security-Token is supplied
+    var sec_tok: u8[>..] = [];
+    let hdr_tok = trim(kboot_http::req_header(req, "x-amz-security-token"));
+    if hdr_tok.len > 0 {
+        sec_tok.append(hdr_tok);
+    } else {
+        let _ = kboot_http::req_query(req, "X-Amz-Security-Token", sec_tok);
+    }
+    if sec_tok.len > 0 {
+        var sts_sk: u8[>..] = [];
+        var sts_role: u8[>..] = [];
+        var sts_pol: u8[>..] = [];
+        if !enterprise_service::qry_verify_sts_session(db, parsed.access_key[..], sec_tok[..], now_sec, sts_sk, sts_role, sts_pol) {
+            return AuthResult {
+                ok: false,
+                err_code: "ExpiredToken",
+                err_msg: "The provided STS security token is expired, revoked, or invalid",
+                ..
+            };
+        }
+        if !crypto_hash::verify_sigv4(req, parsed, sts_sk[..], now_sec) {
+            return AuthResult {
+                ok: false,
+                err_code: "SignatureDoesNotMatch",
+                err_msg: "The request signature we calculated does not match the signature you provided",
+                ..
+            };
+        }
+        return AuthResult {
+            ok: true,
+            principal: iam_ctx::AuthPrincipal {
+                authenticated: true,
+                is_root: sts_role[..] == "admin",
+                access_key: parsed.access_key,
+                role: kboot_ddd::clip(sts_role[..], 31),
+                policy_json: kboot_ddd::clip(sts_pol[..], 4095),
             },
             ..
         };

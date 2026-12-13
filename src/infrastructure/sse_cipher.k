@@ -18,8 +18,9 @@ import kboot_ddd;
 import kboot_auth;
 import src.infrastructure.crypto_hash;
 
-let MAGIC_S3: const u8[:] = "KFS_SSE1";
-let MAGIC_C: const u8[:]  = "KFS_SSC1";
+let MAGIC_S3: const u8[:]  = "KFS_SSE1";
+let MAGIC_C: const u8[:]   = "KFS_SSC1";
+let MAGIC_KMS: const u8[:] = "KFS_KMS1";
 
 fn derive_subkey(domain: const u8[:], key: const u8[:]) -> u8[32] {
     var buf: u8[>..] = [];
@@ -218,6 +219,83 @@ fn decrypt_sse_c(customer_key: const u8[:], envelope: const u8[:], out: u8[>..]&
     let nonce = envelope[8..24];
     let ct = envelope[24..mac_off];
     let enc_key = derive_subkey("kfs-sse-c-enc-v1:", customer_key);
+    var pt: u8[>..] = [];
+    ctr_xor(enc_key, nonce, ct, pt);
+    out.clear();
+    out.append(pt[..]);
+    return kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// SSE-KMS Envelope Encryption (Per-Object Random 256-bit DEK Wrapped via External KMS)
+// Format: "KFS_KMS1" (8B) | wlen (2B BE) | wrapped_dek (wlen B) | nonce (16B) | ct (N B) | hmac (32B)
+// Anchored in StsSessionAndKmsEnvelope.tla (`TamperedKmsEnvelopeFailsClosed`).
+// ---------------------------------------------------------------------------
+
+fn generate_dek(dek: u8[32]&) {
+    if !random_bytes(dek[..]) {
+        var n1: u8[16] = [0; 16];
+        var n2: u8[16] = [0; 16];
+        fill_nonce(n1);
+        fill_nonce(n2);
+        for i in 16 { dek[i] = n1[i]; dek[16 + i] = n2[i]; }
+    }
+}
+
+fn encrypt_sse_kms(dek: const u8[:], wrapped_dek: const u8[:],
+                   plaintext: const u8[:], out: u8[>..]&) -> kboot_ddd::DomainError {
+    if dek.len != 32 || wrapped_dek.len == 0 || wrapped_dek.len > 4096 {
+        return kboot_ddd::err_validation("SSE-KMS", "invalid DEK or wrapped DEK length");
+    }
+    var nonce: u8[16] = [0; 16];
+    fill_nonce(nonce);
+    let enc_key = derive_subkey("kfs-sse-kms-enc-v1:", dek);
+    let mac_key = derive_subkey("kfs-sse-kms-mac-v1:", dek);
+
+    var env: u8[>..] = [];
+    env.append(MAGIC_KMS);
+    env.push(((wrapped_dek.len >> 8) & 0xFF) as! u8);
+    env.push((wrapped_dek.len & 0xFF) as! u8);
+    env.append(wrapped_dek);
+    env.append(nonce[..]);
+    ctr_xor(enc_key, nonce[..], plaintext, env);
+    let tag = kboot_auth::hmac_sha256(mac_key[..], env[..]);
+    env.append(tag[..]);
+
+    out.clear();
+    out.append(env[..]);
+    return kboot_ddd::ok_err();
+}
+
+fn extract_kms_wrapped_dek(envelope: const u8[:], wrapped_out: u8[>..]&) -> bool {
+    wrapped_out.clear();
+    if envelope.len < 10 + 16 + 32 || !starts_with(envelope, MAGIC_KMS) { return false; }
+    let wlen = ((envelope[8] as i64) << 8) | envelope[9];
+    if wlen <= 0 || 10 + wlen + 16 + 32 > envelope.len { return false; }
+    wrapped_out.append(envelope[10..10 + wlen]);
+    return true;
+}
+
+fn decrypt_sse_kms(dek: const u8[:], envelope: const u8[:], out: u8[>..]&) -> kboot_ddd::DomainError {
+    if dek.len != 32 || envelope.len < 10 + 16 + 32 || !starts_with(envelope, MAGIC_KMS) {
+        return kboot_ddd::err_forbidden("invalid SSE-KMS envelope or DEK");
+    }
+    let wlen = ((envelope[8] as i64) << 8) | envelope[9];
+    if wlen <= 0 || 10 + wlen + 16 + 32 > envelope.len {
+        return kboot_ddd::err_forbidden("truncated SSE-KMS envelope");
+    }
+    let mac_off = envelope.len - 32;
+    let signed_part = envelope[..mac_off];
+    let got_tag = envelope[mac_off..];
+    let mac_key = derive_subkey("kfs-sse-kms-mac-v1:", dek);
+    let exp_tag = kboot_auth::hmac_sha256(mac_key[..], signed_part);
+    if !kboot_auth::ct_eq(got_tag, exp_tag[..]) {
+        return kboot_ddd::err_forbidden("SSE-KMS authentication tag verification failed");
+    }
+    let nonce_off = 10 + wlen;
+    let nonce = envelope[nonce_off..nonce_off + 16];
+    let ct = envelope[nonce_off + 16..mac_off];
+    let enc_key = derive_subkey("kfs-sse-kms-enc-v1:", dek);
     var pt: u8[>..] = [];
     ctr_xor(enc_key, nonce, ct, pt);
     out.clear();

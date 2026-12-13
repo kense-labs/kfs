@@ -22,17 +22,33 @@ import src.application.bucket_service;
 import src.application.object_service;
 import src.application.multipart_service;
 import src.application.admin_service;
+import src.application.enterprise_service;
 import src.interfaces.s3_xml;
 import src.interfaces.s3_auth;
+import src.interfaces.protocol_router;
 
 struct ServerCtx {
     region: u8[..31] = "us-east-1",
     root_access_key: u8[..63] = "kfsadmin",
     root_secret_key: u8[..127] = "kfsadmin123",
+    cluster_secret: u8[..127] = "",
+    oidc_secret: u8[..127] = "",
     audit_log_path: u8[..255] = "",
     db_path: u8[..255] = "",
     pool: shard_store::DrivePool = shard_store::DrivePool { .. },
     crypto: object_service::CryptoConfig = object_service::CryptoConfig { .. },
+}
+
+fn make_ectx(ctx: const ServerCtx&) -> protocol_router::EnterpriseCtx {
+    return protocol_router::EnterpriseCtx {
+        region: ctx.region,
+        root_access_key: ctx.root_access_key,
+        root_secret_key: ctx.root_secret_key,
+        cluster_secret: ctx.cluster_secret,
+        oidc_secret: ctx.oidc_secret,
+        pool: ctx.pool,
+        crypto: ctx.crypto,
+    };
 }
 
 struct ServerStats {
@@ -128,6 +144,11 @@ fn set_object_common_headers(resp: kboot_http::Response&, obj: const object_ctx:
     }
     if obj.sse_mode[..] == "AES256" {
         kboot_http::resp_set_header(resp, "x-amz-server-side-encryption", "AES256");
+    } else if obj.sse_mode[..] == "aws:kms" {
+        kboot_http::resp_set_header(resp, "x-amz-server-side-encryption", "aws:kms");
+        if obj.sse_key_id.len > 0 {
+            kboot_http::resp_set_header(resp, "x-amz-server-side-encryption-aws-kms-key-id", obj.sse_key_id[..]);
+        }
     } else if obj.sse_mode[..] == "SSE-C" {
         kboot_http::resp_set_header(resp, "x-amz-server-side-encryption-customer-algorithm", "AES256");
         var md5_raw: u8[>..] = [];
@@ -418,6 +439,10 @@ fn handle_admin(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http
         kboot_http::resp_json(resp, 200, "{\"status\":\"snapshot_saved\"}");
         return;
     }
+    let ectx = make_ectx(ctx);
+    if protocol_router::handle_admin_enterprise(ectx, db, req, resp) {
+        return;
+    }
     kboot_http::resp_json(resp, 404, "{\"error\":\"admin_route_not_found\"}");
 }
 
@@ -463,7 +488,20 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
         return;
     }
 
-    // 4. Authenticate Request (SigV4 Header, SigV4 Presigned URL, Admin Bearer, or Anonymous)
+    // 3b. Inter-Node Cluster RPC, OpenStack Keystone/Swift, and AWS STS (custom auth flows)
+    let ectx_pre = make_ectx(ctx);
+    if protocol_router::handle_cluster_rpc(ectx_pre, db, req, resp) { return; }
+    if protocol_router::handle_keystone_and_swift(ectx_pre, db, req, resp) { return; }
+    if protocol_router::handle_sts(ectx_pre, db, req, resp, req_id[..]) { return; }
+
+    // 3c. WebDAV Gateway (supports HTTP Basic Auth or SigV4)
+    if path == "/dav" || starts_with(path, "/dav/") {
+        let dav_auth = s3_auth::authenticate_request(db, req, ctx.root_access_key[..], ctx.root_secret_key[..], kboot_ddd::now_sec());
+        let _ = protocol_router::handle_webdav(ectx_pre, db, req, resp, dav_auth.principal);
+        return;
+    }
+
+    // 4. Authenticate Request (SigV4 Header, SigV4 Presigned URL, STS Token, Admin Bearer, or Anonymous)
     let auth = s3_auth::authenticate_request(db, req, ctx.root_access_key[..], ctx.root_secret_key[..], kboot_ddd::now_sec());
     if !auth.ok {
         reply_s3_err(resp, 403, auth.err_code[..], auth.err_msg[..], path, req_id[..]);
@@ -471,6 +509,10 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
         return;
     }
     let principal = auth.principal;
+
+    // 4b. S3 Tables (Apache Iceberg REST Catalog) & S3 Vectors API
+    if protocol_router::handle_iceberg(db, req, resp, principal) { return; }
+    if protocol_router::handle_vectors(db, req, resp, principal) { return; }
 
     // 5. Admin API routes
     if starts_with(path, "/kfs/admin/v1/") {
@@ -512,6 +554,12 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
     // A. BUCKET-LEVEL OPERATIONS (`key.len == 0`)
     // =========================================================================
     if key.len == 0 {
+        // Subresources: ?notification and ?replication
+        if (has_query_flag(req, "notification") || has_query_flag(req, "replication")) && principal.authenticated {
+            if protocol_router::handle_bucket_enterprise_sub(db, req, resp, bucket, req_id[..]) {
+                return;
+            }
+        }
         // Subresource: ?versioning
         if has_query_flag(req, "versioning") {
             if method == "GET" {
@@ -1135,6 +1183,17 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
         }
     }
 
+    // 5b. S3 Select (POST /{bucket}/{key}?select / ?select-type=2)
+    if method == "POST" && (has_query_flag(req, "select") || has_query_flag(req, "select-type")) {
+        if !check_s3_authz(db, principal, "s3:GetObject", bucket, key) {
+            reply_s3_err(resp, 403, "AccessDenied", "Access Denied", path, req_id[..]); return;
+        }
+        let ectx_sel = make_ectx(ctx);
+        if protocol_router::handle_s3_select(ectx_sel, db, req, resp, bucket, key, req_id[..]) {
+            return;
+        }
+    }
+
     // 6. PutObject / CopyObject (PUT /{bucket}/{key})
     if method == "PUT" {
         if !check_s3_authz(db, principal, "s3:PutObject", bucket, key) {
@@ -1147,7 +1206,10 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
         let sc = extract_ssec(req, ssec_key, ssec_md5, ssec_err);
         if sc < 0 { reply_domain_err(resp, ssec_err, path, req_id[..]); return; }
         let sse_hdr = trim(kboot_http::req_header(req, "x-amz-server-side-encryption"));
-        let sse_m: const u8[:] = if sc == 1 { "SSE-C" } else if sse_hdr == "AES256" { "AES256" } else { "" };
+        let sse_m: const u8[:] = if sc == 1 { "SSE-C" } else if sse_hdr == "aws:kms" { "aws:kms" } else if sse_hdr == "AES256" { "AES256" } else { "" };
+        let kms_kid_h = trim(kboot_http::req_header(req, "x-amz-server-side-encryption-aws-kms-key-id"));
+        let comp_h = kboot_http::eq_fold(trim(kboot_http::req_header(req, "x-kfs-compress")), "true");
+        let pool_h = trim(kboot_http::req_header(req, "x-kfs-pool-id"));
 
         var rmode = trim(kboot_http::req_header(req, "x-amz-object-lock-mode"));
         var runtil: i64 = 0;
@@ -1170,6 +1232,9 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
             sse_mode: kboot_ddd::clip(sse_m, 15),
             ssec_raw_key: kboot_ddd::clip(ssec_key[..], 32),
             ssec_key_md5: kboot_ddd::clip(ssec_md5[..], 32),
+            kms_key_id: kboot_ddd::clip(kms_kid_h, 63),
+            compress: comp_h,
+            pool_id: kboot_ddd::clip(if pool_h.len > 0 { pool_h } else { "pool-0" }, 31),
             retention_mode: kboot_ddd::clip(rmode, 15),
             retain_until_sec: runtil,
             legal_hold: lhold,
@@ -1218,6 +1283,7 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
         kboot_http::resp_set_header(resp, "x-amz-request-id", req_id[..]);
         set_object_common_headers(resp, out_obj);
         kboot_http::resp_empty(resp, 200);
+        enterprise_service::cmd_emit_object_event(db, bucket, key, "s3:ObjectCreated:Put", out_obj.size_bytes, out_obj.etag[..]);
         s3_auth::write_audit_event(ctx.audit_log_path[..], req_id[..], principal, method, path, "s3:PutObject", 200);
         return;
     }
@@ -1347,6 +1413,7 @@ fn dispatch(ctx: ServerCtx&, db: const kboot_orm::Db&, req: const kboot_http::Re
             kboot_http::resp_set_header(resp, "x-amz-version-id", dres.version_id[..]);
         }
         kboot_http::resp_empty(resp, 204);
+        enterprise_service::cmd_emit_object_event(db, bucket, key, "s3:ObjectRemoved:Delete", 0, "");
         s3_auth::write_audit_event(ctx.audit_log_path[..], req_id[..], principal, method, path, "s3:DeleteObject", 204);
         return;
     }

@@ -12,18 +12,24 @@ import kboot_auth;
 import kboot_orm;
 import src.domain.bucket_ctx;
 import src.domain.object_ctx;
+import src.domain.enterprise_ctx;
 import src.infrastructure.crypto_hash;
 import src.infrastructure.sse_cipher;
 import src.infrastructure.shard_store;
+import src.infrastructure.peer_rpc;
 import src.infrastructure.schema;
 import src.application.bucket_service;
 
 struct CryptoConfig {
     default_sse_s3: bool = false,
+    default_compress: bool = false,
     master_key: u8[..127] = "",
     key_id: u8[..31] = "k1",
     prev_master_key: u8[..127] = "",
     prev_key_id: u8[..31] = "",
+    kms_endpoint: u8[..255] = "",
+    kms_token: u8[..127] = "",
+    kms_key_name: u8[..63] = "kfs-master",
 }
 
 struct PutObjectOpts {
@@ -34,9 +40,12 @@ struct PutObjectOpts {
     checksum_sha256_b64: u8[..63] = "",
     if_none_match: u8[..127] = "",
     if_match: u8[..127] = "",
-    sse_mode: u8[..15] = "",      // "" (default), "AES256" (SSE-S3), "SSE-C"
+    sse_mode: u8[..15] = "",      // "" (default), "AES256" (SSE-S3), "SSE-C", "aws:kms"
     ssec_raw_key: u8[..32] = "",  // Transient in-memory only; NEVER persisted!
     ssec_key_md5: u8[..32] = "",
+    kms_key_id: u8[..63] = "",
+    compress: bool = false,
+    pool_id: u8[..31] = "pool-0",
     retention_mode: u8[..15] = "",
     retain_until_sec: i64 = 0,
     legal_hold: bool = false,
@@ -160,6 +169,76 @@ fn qry_get_object_meta(db: const kboot_orm::Db&, bucket: const u8[:], key: const
     return true, kboot_ddd::ok_err();
 }
 
+fn qry_object_ext(db: const kboot_orm::Db&, bucket: const u8[:], key: const u8[:],
+                  version_id: const u8[:], pool_id_out: u8[>..]&, tier_name_out: u8[>..]&,
+                  tier_key_out: u8[>..]&, compressed_out: bool&, kms_key_out: u8[>..]&) {
+    pool_id_out.clear(); pool_id_out.append("pool-0");
+    tier_name_out.clear(); tier_key_out.clear(); kms_key_out.clear();
+    compressed_out = false;
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT pool_id, tier_name, tier_key, compressed, kms_key_id FROM kfs_object_ext WHERE bucket = ? AND obj_key = ? AND version_id = ?");
+    if kboot_ddd::is_err(err) { return; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, bucket);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, key);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 3, version_id);
+    if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        pool_id_out.clear(); bucket_service::col_str(stmt, 0, pool_id_out);
+        bucket_service::col_str(stmt, 1, tier_name_out);
+        bucket_service::col_str(stmt, 2, tier_key_out);
+        compressed_out = kboot_orm::sqlite_col_int(stmt, 3) != 0;
+        bucket_service::col_str(stmt, 4, kms_key_out);
+    }
+    kboot_orm::sqlite_finalize(stmt);
+}
+
+fn load_pool_by_id(db: const kboot_orm::Db&, default_pool: const shard_store::DrivePool&,
+                   pool_id: const u8[:], out: shard_store::DrivePool&) -> bool {
+    if pool_id.len == 0 || pool_id == "pool-0" {
+        out = default_pool;
+        return true;
+    }
+    let stmt, err = kboot_orm::db_prepare(db, "SELECT drives_csv, parity FROM kfs_pools WHERE pool_id = ?");
+    if kboot_ddd::is_err(err) { out = default_pool; return false; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, pool_id);
+    var ok = false;
+    if kboot_orm::sqlite_step(stmt) == kboot_orm::SQLITE_ROW {
+        var csv: u8[>..] = []; bucket_service::col_str(stmt, 0, csv);
+        let par = kboot_orm::sqlite_col_int(stmt, 1);
+        let p, perr = shard_store::pool_from_csv(csv[..], par);
+        if !kboot_ddd::is_err(perr) {
+            out = p;
+            out.cluster_secret = default_pool.cluster_secret;
+            ok = true;
+        }
+    }
+    kboot_orm::sqlite_finalize(stmt);
+    if !ok { out = default_pool; }
+    return ok;
+}
+
+fn fetch_tiered_bytes(db: const kboot_orm::Db&, tier_name: const u8[:], tier_key: const u8[:],
+                      out: u8[>..]&) -> kboot_ddd::DomainError {
+    let stmt, err = kboot_orm::db_prepare(db,
+        "SELECT endpoint, remote_bucket, access_key, secret_key, region FROM kfs_tiers WHERE tier_name = ?");
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, tier_name);
+    if kboot_orm::sqlite_step(stmt) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(stmt);
+        return kboot_ddd::err_not_found("TierNotFound", tier_name);
+    }
+    var ep: u8[>..] = []; bucket_service::col_str(stmt, 0, ep);
+    var rb: u8[>..] = []; bucket_service::col_str(stmt, 1, rb);
+    var ak: u8[>..] = []; bucket_service::col_str(stmt, 2, ak);
+    var sk: u8[>..] = []; bucket_service::col_str(stmt, 3, sk);
+    var rg: u8[>..] = []; bucket_service::col_str(stmt, 4, rg);
+    kboot_orm::sqlite_finalize(stmt);
+    let st = peer_rpc::s3_remote_get(ep[..], rb[..], tier_key, rg[..], ak[..], sk[..], out);
+    if st != 200 {
+        return kboot_ddd::err_infra("TierReadFailed", "failed reading tiered object from remote storage");
+    }
+    return kboot_ddd::ok_err();
+}
+
 // Check if any remaining row still references `content_id` before physically deleting shards.
 fn content_id_refcount(db: const kboot_orm::Db&, content_id: const u8[:]) -> i64 {
     if content_id.len == 0 { return 0; }
@@ -217,32 +296,59 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         }
     }
 
-    // 2. Apply Server-Side Encryption (SSE-C or SSE-S3) before RS erasure sharding
+    // 2. Optional Pure-K KFSZ1 lossless compression before encryption
+    let do_comp = opts.compress || crypto.default_compress;
+    var work_plain: u8[>..] = [];
+    if do_comp {
+        enterprise_ctx::compress_bytes(payload, work_plain);
+    } else {
+        work_plain.append(payload);
+    }
+
+    // 2b. Apply Server-Side Encryption (SSE-C, SSE-KMS, or SSE-S3) before RS erasure sharding
     var eff_sse: u8[..15] = "NONE";
     var eff_kid: u8[..31] = "";
     var eff_ssec_md5: u8[..32] = "";
+    var eff_kms_key: u8[..63] = "";
     var to_store: u8[>..] = [];
 
     if opts.sse_mode[..] == "SSE-C" {
-        let eerr = sse_cipher::encrypt_sse_c(opts.ssec_raw_key[..], payload, to_store);
+        let eerr = sse_cipher::encrypt_sse_c(opts.ssec_raw_key[..], work_plain[..], to_store);
         if kboot_ddd::is_err(eerr) { return eerr; }
         eff_sse = "SSE-C";
         eff_ssec_md5 = opts.ssec_key_md5;
+    } else if opts.sse_mode[..] == "aws:kms" {
+        let kname = if opts.kms_key_id.len > 0 { opts.kms_key_id[..] } else { crypto.kms_key_name[..] };
+        var dek: u8[32] = [0; 32];
+        sse_cipher::generate_dek(dek);
+        var wrapped: u8[>..] = [];
+        let werr = peer_rpc::kms_wrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], kname, dek[..], wrapped);
+        if kboot_ddd::is_err(werr) { return werr; }
+        let eerr = sse_cipher::encrypt_sse_kms(dek[..], wrapped[..], work_plain[..], to_store);
+        if kboot_ddd::is_err(eerr) { return eerr; }
+        eff_sse = "aws:kms";
+        eff_kid = kboot_ddd::clip(kname, 31);
+        eff_kms_key = kboot_ddd::clip(kname, 63);
     } else if opts.sse_mode[..] == "AES256" || (opts.sse_mode.len == 0 && crypto.default_sse_s3 && crypto.master_key.len >= 16) {
-        let eerr = sse_cipher::encrypt_sse_s3(crypto.master_key[..], crypto.key_id[..], payload, to_store);
+        let eerr = sse_cipher::encrypt_sse_s3(crypto.master_key[..], crypto.key_id[..], work_plain[..], to_store);
         if kboot_ddd::is_err(eerr) { return eerr; }
         eff_sse = "AES256";
         eff_kid = crypto.key_id;
     } else {
-        to_store.append(payload);
+        to_store.append(work_plain[..]);
     }
+
+    // Resolve target storage pool (default pool-0 or explicitly routed pool)
+    var eff_pool_id: u8[..31] = if opts.pool_id.len > 0 { opts.pool_id } else { "pool-0" };
+    var target_pool = shard_store::DrivePool { .. };
+    let _ = load_pool_by_id(db, pool, eff_pool_id[..], target_pool);
 
     // 3. Write immutable RS erasure-coded shards under unique content_id (enforces write quorum!)
     var cid: u8[>..] = [];
     kboot_ddd::uuid_v4(cid);
-    let slen, _, serr = shard_store::put_content(pool, cid[..], to_store[..]);
+    let slen, _, serr = shard_store::put_content(target_pool, cid[..], to_store[..]);
     if kboot_ddd::is_err(serr) { return serr; }
-    let total_sh = pool.erasure.data_shards + pool.erasure.parity_shards;
+    let total_sh = target_pool.erasure.data_shards + target_pool.erasure.parity_shards;
 
     // 4. Atomic SQLite WAL transaction: CAS conditional check + quota check + metadata commit
     var uow = kboot_ddd::UnitOfWork { .. };
@@ -381,8 +487,8 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     let _ = kboot_orm::sqlite_bind_text(sins, 13, eff_sse[..]);
     let _ = kboot_orm::sqlite_bind_text(sins, 14, eff_kid[..]);
     let _ = kboot_orm::sqlite_bind_text(sins, 15, eff_ssec_md5[..]);
-    let _ = kboot_orm::sqlite_bind_int(sins, 16, pool.erasure.data_shards);
-    let _ = kboot_orm::sqlite_bind_int(sins, 17, pool.erasure.parity_shards);
+    let _ = kboot_orm::sqlite_bind_int(sins, 16, target_pool.erasure.data_shards);
+    let _ = kboot_orm::sqlite_bind_int(sins, 17, target_pool.erasure.parity_shards);
     let _ = kboot_orm::sqlite_bind_int(sins, 18, slen);
     let _ = kboot_orm::sqlite_bind_text(sins, 19, eff_rmode[..]);
     let _ = kboot_orm::sqlite_bind_int(sins, 20, eff_runtil);
@@ -394,8 +500,22 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     kboot_orm::sqlite_finalize(sins);
     if rc != kboot_orm::SQLITE_DONE {
         let _ = kboot_orm::db_rollback(db);
-        shard_store::delete_content(pool, cid[..], total_sh);
+        shard_store::delete_content(target_pool, cid[..], total_sh);
         return kboot_ddd::err_infra("db_insert", "failed persisting object metadata");
+    }
+
+    // Record extended metadata (pool_id, compression flag, KMS key)
+    let sext, eext = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kfs_object_ext (bucket, obj_key, version_id, pool_id, tier_name, tier_key, compressed, kms_key_id) VALUES (?, ?, ?, ?, '', '', ?, ?)");
+    if !kboot_ddd::is_err(eext) {
+        let _ = kboot_orm::sqlite_bind_text(sext, 1, bucket);
+        let _ = kboot_orm::sqlite_bind_text(sext, 2, key);
+        let _ = kboot_orm::sqlite_bind_text(sext, 3, vid[..]);
+        let _ = kboot_orm::sqlite_bind_text(sext, 4, eff_pool_id[..]);
+        let _ = kboot_orm::sqlite_bind_int(sext, 5, if do_comp { 1 } else { 0 });
+        let _ = kboot_orm::sqlite_bind_text(sext, 6, eff_kms_key[..]);
+        let _ = kboot_orm::sqlite_step(sext);
+        kboot_orm::sqlite_finalize(sext);
     }
 
     // Update authoritative bucket quota ledger atomically inside same tx
@@ -452,8 +572,8 @@ fn cmd_put_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
     out.sse_mode = eff_sse[..];
     out.sse_key_id = eff_kid[..];
     out.ssec_key_md5 = eff_ssec_md5[..];
-    out.erasure_k = pool.erasure.data_shards;
-    out.erasure_m = pool.erasure.parity_shards;
+    out.erasure_k = target_pool.erasure.data_shards;
+    out.erasure_m = target_pool.erasure.parity_shards;
     out.shard_size = slen;
     out.retention_mode = eff_rmode[..];
     out.retain_until_sec = eff_runtil;
@@ -479,6 +599,17 @@ fn decrypt_object_bytes(obj: const object_ctx::ObjectAggregate&, crypto: const C
             return kboot_ddd::err_forbidden("Access Denied: valid SSE-C customer encryption key required");
         }
         return sse_cipher::decrypt_sse_c(ssec_raw_key, raw_stored, plain_out);
+    }
+    if obj.sse_mode[..] == "aws:kms" {
+        var wrapped: u8[>..] = [];
+        if !sse_cipher::extract_kms_wrapped_dek(raw_stored, wrapped) {
+            return kboot_ddd::err_forbidden("corrupt SSE-KMS envelope");
+        }
+        let kname = if obj.sse_key_id.len > 0 { obj.sse_key_id[..] } else { crypto.kms_key_name[..] };
+        var dek: u8[>..] = [];
+        let uerr = peer_rpc::kms_unwrap_dek(crypto.kms_endpoint[..], crypto.kms_token[..], kname, wrapped[..], dek);
+        if kboot_ddd::is_err(uerr) { return uerr; }
+        return sse_cipher::decrypt_sse_kms(dek[..], raw_stored, plain_out);
     }
     if obj.sse_mode[..] == "AES256" {
         let derr = sse_cipher::decrypt_sse_s3(crypto.master_key[..], obj.sse_key_id[..], raw_stored, plain_out);
@@ -533,15 +664,38 @@ fn qry_get_object(db: const kboot_orm::Db&, pool: const shard_store::DrivePool&,
         }
     }
 
-    var raw_stored: u8[>..] = [];
-    let rerr = shard_store::get_content(
-        pool, meta_out.content_id[..], stored_len,
-        meta_out.erasure_k, meta_out.erasure_m, meta_out.shard_size,
-        true, raw_stored, rmetrics
-    );
-    if kboot_ddd::is_err(rerr) { return rerr; }
+    var obj_pool_id: u8[>..] = [];
+    var tier_name: u8[>..] = [];
+    var tier_key: u8[>..] = [];
+    var is_comp = false;
+    var kms_kid: u8[>..] = [];
+    qry_object_ext(db, bucket, key, meta_out.version_id[..], obj_pool_id, tier_name, tier_key, is_comp, kms_kid);
 
-    return decrypt_object_bytes(meta_out, crypto, ssec_raw_key, ssec_key_md5, raw_stored[..], payload_out);
+    var raw_stored: u8[>..] = [];
+    if tier_name.len > 0 {
+        let terr = fetch_tiered_bytes(db, tier_name[..], tier_key[..], raw_stored);
+        if kboot_ddd::is_err(terr) { return terr; }
+    } else {
+        var read_pool = shard_store::DrivePool { .. };
+        let _ = load_pool_by_id(db, pool, obj_pool_id[..], read_pool);
+        let rerr = shard_store::get_content(
+            read_pool, meta_out.content_id[..], stored_len,
+            meta_out.erasure_k, meta_out.erasure_m, meta_out.shard_size,
+            true, raw_stored, rmetrics
+        );
+        if kboot_ddd::is_err(rerr) { return rerr; }
+    }
+
+    var dec_buf: u8[>..] = [];
+    let derr = decrypt_object_bytes(meta_out, crypto, ssec_raw_key, ssec_key_md5, raw_stored[..], dec_buf);
+    if kboot_ddd::is_err(derr) { return derr; }
+
+    if is_comp {
+        return enterprise_ctx::decompress_bytes(dec_buf[..], payload_out);
+    }
+    payload_out.clear();
+    payload_out.append(dec_buf[..]);
+    return kboot_ddd::ok_err();
 }
 
 // ---------------------------------------------------------------------------

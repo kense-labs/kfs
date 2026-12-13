@@ -23,9 +23,10 @@ import src.infrastructure.net_tls;
 import src.application.bucket_service;
 import src.application.object_service;
 import src.application.admin_service;
+import src.application.enterprise_service;
 import src.interfaces.s3_router;
 
-let VERSION: const u8[:] = "v1.0.0 (100% Pure-K S3 Object Storage · RS Erasure Coding · Native TLS 1.3 · TLA+ Verified)";
+let VERSION: const u8[:] = "v2.0.0 (100% Pure-K Enterprise S3/WebDAV/Swift/Iceberg/Vectors · Distributed RS · Native TLS 1.3 · TLA+ Verified)";
 
 // Command indices
 let CMD_ROOT: i64             = 0;
@@ -69,8 +70,14 @@ let F_NEW_KEY_ID: i64    = 21;
 let F_DAY_SECS: i64      = 22;
 let F_SNAP_PATH: i64     = 23;
 let F_HOST: i64          = 24;
+let F_CLUSTER_SECRET: i64 = 25;
+let F_KMS_ENDPOINT: i64   = 26;
+let F_KMS_TOKEN: i64      = 27;
+let F_KMS_KEY: i64        = 28;
+let F_OIDC_SECRET: i64    = 29;
+let F_COMPRESS: i64       = 30;
 
-let CLI_FLAGS: const cordis_cli::Flag[25] = [
+let CLI_FLAGS: const cordis_cli::Flag[31] = [
     cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./kfs-data", has_default: true, inherit: true, summary: "Metadata DB, TLS PKI, and default drive root directory" },
     cordis_cli::Flag { name: "drives", kind: cordis_cli::TEXT, value_name: "CSV", inherit: true, summary: "Comma-separated drive directories for RS erasure set (e.g. d1,d2,d3,d4)" },
     cordis_cli::Flag { name: "parity", kind: cordis_cli::INTEGER, value_name: "M", default_value: "-1", has_default: true, inherit: true, summary: "Reed-Solomon parity shards (-1 = automatic optimal parity)" },
@@ -96,6 +103,12 @@ let CLI_FLAGS: const cordis_cli::Flag[25] = [
     cordis_cli::Flag { command: CMD_LIFECYCLE_RUN, name: "day-secs", kind: cordis_cli::INTEGER, value_name: "SEC", default_value: "86400", has_default: true, summary: "Seconds per lifecycle day (default 86400)" },
     cordis_cli::Flag { name: "file", kind: cordis_cli::TEXT, value_name: "PATH", inherit: true, summary: "Snapshot file path" },
     cordis_cli::Flag { command: CMD_SERVER, name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, summary: "Bind host address" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "cluster-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "", has_default: true, summary: "Shared HMAC secret for distributed peer shard & site RPC" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "kms-endpoint", kind: cordis_cli::TEXT, value_name: "URL", default_value: "", has_default: true, summary: "External KMS (Vault Transit) HTTP endpoint URL" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "kms-token", kind: cordis_cli::TEXT, value_name: "TOKEN", default_value: "", has_default: true, summary: "External KMS authentication token (X-Vault-Token)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "kms-key", kind: cordis_cli::TEXT, value_name: "NAME", default_value: "kfs-master", has_default: true, summary: "Default External KMS Transit key name" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "oidc-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "", has_default: true, summary: "OIDC HS256 JWT signing secret for STS AssumeRoleWithWebIdentity" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "compress", summary: "Enable transparent Pure-K KFSZ1 lossless object compression by default" },
 ];
 
 fn resolve_pool(app: cordis_cli::App&, inv: cordis_cli::Invocation&,
@@ -311,11 +324,13 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let data_dir = cordis_cli::get(app, inv, F_DATA_DIR);
     let _ = net_tls::mkdir_p(data_dir);
 
-    let pool, perr = resolve_pool(app, inv, data_dir);
+    var pool, perr = resolve_pool(app, inv, data_dir);
     if kboot_ddd::is_err(perr) {
         write_stderr(str("fatal: invalid drive pool: ", perr.message[..], "\n"));
         return 1;
     }
+    let csec = cordis_cli::get(app, inv, F_CLUSTER_SECRET);
+    pool.cluster_secret = kboot_ddd::clip(csec, 127);
     let init_ok = shard_store::pool_init_dirs(pool);
     if init_ok < erasure_ctx::read_quorum(pool.erasure) {
         write_stderr("fatal: insufficient healthy drives to meet erasure read quorum\n");
@@ -335,6 +350,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         write_stderr(str("fatal: schema migration failed: ", merr.message[..], "\n"));
         return 1;
     }
+    enterprise_service::ensure_default_pool(db, pool);
 
     let host = cordis_cli::get(app, inv, F_HOST);
     let port_i, _ = cordis_cli::get_int(app, inv, F_PORT);
@@ -382,6 +398,11 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let enc_k = cordis_cli::get(app, inv, F_ENC_KEY);
     let enc_id = cordis_cli::get(app, inv, F_ENC_KEY_ID);
     let def_sse = cordis_cli::get_bool(app, inv, F_DEFAULT_SSE);
+    let def_comp = cordis_cli::get_bool(app, inv, F_COMPRESS);
+    let kms_ep = cordis_cli::get(app, inv, F_KMS_ENDPOINT);
+    let kms_tok = cordis_cli::get(app, inv, F_KMS_TOKEN);
+    let kms_key = cordis_cli::get(app, inv, F_KMS_KEY);
+    let oidc_sec = cordis_cli::get(app, inv, F_OIDC_SECRET);
     let audit_log = cordis_cli::get(app, inv, F_AUDIT_LOG);
     let tick_i, _ = cordis_cli::get_int(app, inv, F_TICK_MS);
     let tick_ms = if tick_i >= 200 { tick_i as! i32 } else { 5000 };
@@ -390,15 +411,21 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         region: kboot_ddd::clip(reg, 31),
         root_access_key: kboot_ddd::clip(ak, 63),
         root_secret_key: kboot_ddd::clip(sk, 127),
+        cluster_secret: kboot_ddd::clip(csec, 127),
+        oidc_secret: kboot_ddd::clip(oidc_sec, 127),
         audit_log_path: kboot_ddd::clip(audit_log, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
         pool: pool,
         crypto: object_service::CryptoConfig {
             default_sse_s3: def_sse,
+            default_compress: def_comp,
             master_key: kboot_ddd::clip(enc_k, 127),
             key_id: kboot_ddd::clip(enc_id, 31),
             prev_master_key: "",
             prev_key_id: "",
+            kms_endpoint: kboot_ddd::clip(kms_ep, 255),
+            kms_token: kboot_ddd::clip(kms_tok, 127),
+            kms_key_name: kboot_ddd::clip(kms_key, 63),
         },
     };
     g_server_stats = s3_router::ServerStats { .. };
