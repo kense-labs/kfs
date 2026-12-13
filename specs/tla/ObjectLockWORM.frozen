@@ -1,0 +1,12 @@
+# model-check-design freeze: spec=ObjectLockWORM.tla config=ObjectLockWORM.cfg at 2026-12-13T06:36Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 7b7652634f260db62c7c074b620640300fe00a76c9acdf79229d1be549334278 ComplianceNeverDeletedBeforeExpiry
+inv 43641c44d63415bb5e967a92490defd62bceaa49ca5fed137aef259002bcd5d9 ComplianceRetentionNeverShortened
+inv 9c0f5f0af3f151ca9067020cbf411c53c7ef85a0786351d1a992634a3ebdaba7 LegalHoldBlocksAllDeletes
+const MaxTime 3
+action AttemptDelete
+action Done
+action SetLegalHold
+action TickClock
+action UpdateRetention
+deadlock on

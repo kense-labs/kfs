@@ -1,0 +1,14 @@
+# model-check-design freeze: spec=MultipartUploadLifecycle.tla config=MultipartUploadLifecycle.cfg at 2026-12-13T06:36Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 20b23a4f6758fac9ab6e75adaba5195fd1caf6c7634371e930296bcd1e55e09a CompleteAndAbortMutuallyExclusive
+inv 24e3e0f43f8d98ab441115f9024259dadc8276a7638ee9bcf6ec8b293df26384 CompleteRequiresAllDeclaredParts
+inv 71896a189b320a3d64a494277de16fdd230d387de0254c246d4d0914e7240fc5 NoOrphanStagingAfterTerminal
+const Parts {p1, p2}
+const Actors {a1, a2}
+action AbortUploadCas
+action CompleteUploadCas
+action Done
+action LoadForFinalize
+action RejectLateUpload
+action UploadPart
+deadlock on

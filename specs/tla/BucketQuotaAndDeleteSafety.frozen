@@ -1,0 +1,15 @@
+# model-check-design freeze: spec=BucketQuotaAndDeleteSafety.tla config=BucketQuotaAndDeleteSafety.cfg at 2026-12-13T06:36Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv d9f88be6ecdf16373d0be54f5e03ad4d84aa461c031680435614adad8d90f0cb QuotaNeverExceeded
+inv 3dc4e4fa20f89374a54e1c1967a7ae4b37cea10ac0ab04890965fab0d45483c8 NonEmptyBucketNeverDeleted
+inv 3f6e0c17a73c35ffd508c13a08e45da2559d6de4d4418197ab39c6be5ca2cd36 QuotaLedgerMatchesLiveBytes
+const Keys {k1, k2}
+const HardQuota 5
+const Sizes {2, 3, 4}
+action DeleteBucketSafe
+action DeleteObjectRefund
+action Done
+action FinishMpu
+action PutOrOverwriteObject
+action StartMpu
+deadlock on

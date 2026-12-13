@@ -1,0 +1,16 @@
+# model-check-design freeze: spec=EncryptionEnvelopeAndKeyRotation.tla config=EncryptionEnvelopeAndKeyRotation.cfg at 2026-12-13T06:36Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv e90adbd6c5d68fde29c4e25b3b4cadb7b835db5b6afa2ce9a626cf41510ac3e1 NoPlaintextShardPersisted
+inv 80a07f2f3ed2906ba1f0da8fe2553b62cf05fc662e0e395e6fdd5c8c39b07e1c TamperAlwaysRejected
+inv fb9e3bea89385859ab7a57249a4be0e19ba27e3ac095f46625e6e7de292996ed SsecKeyNeverPersisted
+inv 7280a827cf861c13e2a2c94bdd9189a6066ce637b23feb0f24c83d6cd48da60f RotationPreservesReadability
+const Keys {k1, k2}
+const KeyIds {kid1, kid2}
+const Plaintexts {pt1, pt2}
+action DecryptObject
+action Done
+action PutSseC
+action PutSseS3
+action RotateSseS3Key
+action TamperShard
+deadlock on

@@ -1,0 +1,13 @@
+# model-check-design freeze: spec=ObjectCASAndVersioning.tla config=ObjectCASAndVersioning.cfg at 2026-12-13T06:36Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 57d90596440382e1da633824fe24cd2869919c3635405bbb3a882f7cff166810 IfNoneMatchAtMostOneWinner
+inv 5bfbca9dcd082782b5d67606608dc32944c68bf0377fed30237c8bb164d3b216 ExactlyOneCurrentVersion
+inv 91a6561a2ede948e1deef7bf2bd98c503887fea941dc537f58f179f4e8663f98 MonotonicObjectSeq
+inv ad2dcb9f710796c6586ea5f6d2c2d42965b1d9c9f5c1e1c5867a81e371d13450 OutboxMatchesCommittedMutations
+const Writers {w1, w2}
+action Accept412
+action Done
+action OverwriteVersionedTx
+action PutIfNoneMatchTx
+action StageShards
+deadlock on

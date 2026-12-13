@@ -1,0 +1,204 @@
+PATH="/opt/homebrew/opt/openjdk/bin:$PATH" DMOKA_TLA_SCRIPTS="/Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts" bash tests/verify_tla.sh
+=== KFS Formal Verification Suite (6 TLA+ Specs / 21 Invariants, sync=4e8e6784f01e) ===
+
+--- [1/5] Code Anchor Verification (anchors.sh) ---
+[ErasureQuorumAndHeal]
+ANCHORS OK
+[ObjectCASAndVersioning]
+ANCHORS OK
+[MultipartUploadLifecycle]
+ANCHORS OK
+[ObjectLockWORM]
+ANCHORS OK
+[EncryptionEnvelopeAndKeyRotation]
+ANCHORS OK
+[BucketQuotaAndDeleteSafety]
+ANCHORS OK
+
+--- [2/5] Exhaustive TLC Verification (Base Size) ---
+[ErasureQuorumAndHeal — base]
+checks: CommittedObjectAlwaysReadable BitrotNeverReturnedToClient HealPreservesExactData FailedWriteLeavesNoPartialVisible
+deadlock check: on
+states: 9985 generated, 2372 distinct, 0 left on queue, depth 9
+actions (times enabled): Done=548 DriveFail=1496 DriveRecoverEmpty=2680 HealDegradedDrive=1656 InjectBitrot=472 PutObjectQuorum=824 ReadAndVerifyShards=2308
+VERDICT: PASS
+reason: 2372 distinct states, every action enabled, checks hold: CommittedObjectAlwaysReadable BitrotNeverReturnedToClient HealPreservesExactData FailedWriteLeavesNoPartialVisible
+[ObjectCASAndVersioning — base]
+checks: IfNoneMatchAtMostOneWinner ExactlyOneCurrentVersion MonotonicObjectSeq OutboxMatchesCommittedMutations
+deadlock check: on
+states: 31 generated, 20 distinct, 0 left on queue, depth 7
+actions (times enabled): Accept412=4 Done=2 OverwriteVersionedTx=8 PutIfNoneMatchTx=8 StageShards=8
+VERDICT: PASS
+reason: 20 distinct states, every action enabled, checks hold: IfNoneMatchAtMostOneWinner ExactlyOneCurrentVersion MonotonicObjectSeq OutboxMatchesCommittedMutations
+[MultipartUploadLifecycle — base]
+checks: CompleteAndAbortMutuallyExclusive CompleteRequiresAllDeclaredParts NoOrphanStagingAfterTerminal
+deadlock check: on
+states: 131 generated, 50 distinct, 0 left on queue, depth 7
+actions (times enabled): AbortUploadCas=28 CompleteUploadCas=28 Done=10 LoadForFinalize=24 RejectLateUpload=4 UploadPart=36
+VERDICT: PASS
+reason: 50 distinct states, every action enabled, checks hold: CompleteAndAbortMutuallyExclusive CompleteRequiresAllDeclaredParts NoOrphanStagingAfterTerminal
+[ObjectLockWORM — base]
+checks: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
+deadlock check: on
+states: 434 generated, 90 distinct, 0 left on queue, depth 8
+actions (times enabled): AttemptDelete=42 Done=9 SetLegalHold=64 TickClock=63 UpdateRetention=252
+VERDICT: PASS
+reason: 90 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
+[EncryptionEnvelopeAndKeyRotation — base]
+checks: NoPlaintextShardPersisted TamperAlwaysRejected SsecKeyNeverPersisted RotationPreservesReadability
+deadlock check: on
+states: 801 generated, 137 distinct, 0 left on queue, depth 5
+actions (times enabled): DecryptObject=544 Done=136 PutSseC=4 PutSseS3=8 RotateSseS3Key=32 TamperShard=76
+VERDICT: PASS
+reason: 137 distinct states, every action enabled, checks hold: NoPlaintextShardPersisted TamperAlwaysRejected SsecKeyNeverPersisted RotationPreservesReadability
+[BucketQuotaAndDeleteSafety — base]
+checks: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
+deadlock check: on
+states: 328 generated, 71 distinct, 0 left on queue, depth 6
+actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=48 Done=26 FinishMpu=28 PutOrOverwriteObject=192 StartMpu=28
+VERDICT: PASS
+reason: 71 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
+
+--- [3/5] Exhaustive TLC Verification (+1 Larger Size) ---
+[ErasureQuorumAndHeal — +1 size]
+states: 16365 generated, 3808 distinct, 0 left on queue, depth 9
+actions (times enabled): Done=888 DriveFail=2510 DriveRecoverEmpty=4470 HealDegradedDrive=2710 InjectBitrot=770 PutObjectQuorum=1336 ReadAndVerifyShards=3680
+VERDICT: PASS
+reason: 3808 distinct states, every action enabled, checks hold: CommittedObjectAlwaysReadable BitrotNeverReturnedToClient HealPreservesExactData FailedWriteLeavesNoPartialVisible
+[ObjectCASAndVersioning — +1 size]
+states: 220 generated, 104 distinct, 0 left on queue, depth 10
+actions (times enabled): Accept412=48 Done=3 OverwriteVersionedTx=48 PutIfNoneMatchTx=60 StageShards=60
+VERDICT: PASS
+reason: 104 distinct states, every action enabled, checks hold: IfNoneMatchAtMostOneWinner ExactlyOneCurrentVersion MonotonicObjectSeq OutboxMatchesCommittedMutations
+[MultipartUploadLifecycle — +1 size]
+states: 1121 generated, 290 distinct, 0 left on queue, depth 10
+actions (times enabled): AbortUploadCas=258 CompleteUploadCas=258 Done=22 LoadForFinalize=216 RejectLateUpload=42 UploadPart=324
+VERDICT: PASS
+reason: 290 distinct states, every action enabled, checks hold: CompleteAndAbortMutuallyExclusive CompleteRequiresAllDeclaredParts NoOrphanStagingAfterTerminal
+[ObjectLockWORM — +1 size]
+states: 966 generated, 170 distinct, 0 left on queue, depth 8
+actions (times enabled): AttemptDelete=80 Done=14 SetLegalHold=120 TickClock=128 UpdateRetention=620
+VERDICT: PASS
+reason: 170 distinct states, every action enabled, checks hold: ComplianceNeverDeletedBeforeExpiry ComplianceRetentionNeverShortened LegalHoldBlocksAllDeletes
+[EncryptionEnvelopeAndKeyRotation — +1 size]
+states: 6463 generated, 559 distinct, 0 left on queue, depth 5
+actions (times enabled): DecryptObject=5022 Done=558 PutSseC=9 PutSseS3=27 RotateSseS3Key=540 TamperShard=306
+VERDICT: PASS
+reason: 559 distinct states, every action enabled, checks hold: NoPlaintextShardPersisted TamperAlwaysRejected SsecKeyNeverPersisted RotationPreservesReadability
+[BucketQuotaAndDeleteSafety — +1 size]
+states: 1004 generated, 170 distinct, 0 left on queue, depth 6
+actions (times enabled): DeleteBucketSafe=5 DeleteObjectRefund=156 Done=64 FinishMpu=68 PutOrOverwriteObject=642 StartMpu=68
+VERDICT: PASS
+reason: 170 distinct states, every action enabled, checks hold: QuotaNeverExceeded NonEmptyBucketNeverDeleted QuotaLedgerMatchesLiveBytes
+
+--- [4/5] Able-to-Fail Mutant Proofs (All 21 Invariants) ---
+[ErasureQuorumAndHeal / CommittedObjectAlwaysReadable]
+mutated line 48: IN IF Cardinality(online) >= 1
+reason: Invariant CommittedObjectAlwaysReadable is violated.
+mutant: ErasureQuorumAndHeal.tla:48 'IF Cardinality(online) >= WriteQuorum' -> 'IF Cardinality(online) >= 1' : VIOLATION
+ABLE TO FAIL
+[ErasureQuorumAndHeal / BitrotNeverReturnedToClient]
+mutated line 85: /\ lastReadVal' = "CORRUPT"
+reason: Invariant BitrotNeverReturnedToClient is violated.
+mutant: ErasureQuorumAndHeal.tla:85 'lastReadVal' = committedVer' -> 'lastReadVal' = "CORRUPT"' : VIOLATION
+ABLE TO FAIL
+[ErasureQuorumAndHeal / HealPreservesExactData]
+mutated line 94: /\ shardState' = [shardState EXCEPT ![d] = "STALE_GARBAGE"]
+reason: Invariant HealPreservesExactData is violated.
+mutant: ErasureQuorumAndHeal.tla:94 'shardState' = [shardState EXCEPT ![d] = committedVer]' -> 'shardState' = [shardState EXCEPT ![d] = "STALE_GARBAGE"]' : VIOLATION
+ABLE TO FAIL
+[ErasureQuorumAndHeal / FailedWriteLeavesNoPartialVisible]
+mutated line 52: ELSE /\ UNCHANGED committedVer /\ shardState' = [d \in Drives |-> IF d \in online THEN v ELSE shardState[d]]
+reason: Invariant HealPreservesExactData is violated.
+mutant: ErasureQuorumAndHeal.tla:52 'ELSE /\ UNCHANGED <<committedVer, shardState>>' -> 'ELSE /\ UNCHANGED committedVer /\ shardState' = [d \in Drives |-> IF d \in online THEN v ELSE shardState[d]]' : VIOLATION
+ABLE TO FAIL
+[ObjectCASAndVersioning / IfNoneMatchAtMostOneWinner]
+mutated line 47: /\ IF TRUE
+reason: Invariant IfNoneMatchAtMostOneWinner is violated.
+mutant: ObjectCASAndVersioning.tla:47 'IF ~keyExists' -> 'IF TRUE' : VIOLATION
+ABLE TO FAIL
+[ObjectCASAndVersioning / ExactlyOneCurrentVersion]
+mutated line 62: /\ latestCount' = latestCount + 1
+reason: Invariant ExactlyOneCurrentVersion is violated.
+mutant: ObjectCASAndVersioning.tla:62 'latestCount' = 1' -> 'latestCount' = latestCount + 1' : VIOLATION
+ABLE TO FAIL
+[ObjectCASAndVersioning / MonotonicObjectSeq]
+mutated line 50: /\ globalSeq' = globalSeq
+reason: Invariant MonotonicObjectSeq is violated.
+mutant: ObjectCASAndVersioning.tla:50 'globalSeq' = globalSeq + 1' -> 'globalSeq' = globalSeq' : VIOLATION
+ABLE TO FAIL
+[ObjectCASAndVersioning / OutboxMatchesCommittedMutations]
+mutated line 51: /\ outboxCount' = outboxCount
+reason: Invariant OutboxMatchesCommittedMutations is violated.
+mutant: ObjectCASAndVersioning.tla:51 'outboxCount' = outboxCount + 1' -> 'outboxCount' = outboxCount' : VIOLATION
+ABLE TO FAIL
+[MultipartUploadLifecycle / CompleteAndAbortMutuallyExclusive]
+mutated line 69: /\ IF TRUE
+reason: Invariant CompleteAndAbortMutuallyExclusive is violated.
+mutant: MultipartUploadLifecycle.tla:69 'IF status = "Active" /\ version = loadedVer[a]' -> 'IF TRUE' : VIOLATION
+ABLE TO FAIL
+[MultipartUploadLifecycle / CompleteRequiresAllDeclaredParts]
+mutated line 55: /\ IF status = "Active" /\ version = loadedVer[a]
+reason: Invariant CompleteRequiresAllDeclaredParts is violated.
+mutant: MultipartUploadLifecycle.tla:55 'IF status = "Active" /\ version = loadedVer[a] /\ stagedParts = Parts' -> 'IF status = "Active" /\ version = loadedVer[a]' : VIOLATION
+ABLE TO FAIL
+[MultipartUploadLifecycle / NoOrphanStagingAfterTerminal]
+mutated line 73: /\ UNCHANGED stagedParts
+reason: Invariant NoOrphanStagingAfterTerminal is violated.
+mutant: MultipartUploadLifecycle.tla:73 'stagedParts' = {}' -> 'UNCHANGED stagedParts' : VIOLATION
+ABLE TO FAIL
+[ObjectLockWORM / ComplianceNeverDeletedBeforeExpiry]
+mutated line 73: /\ TRUE
+reason: Invariant ComplianceNeverDeletedBeforeExpiry is violated.
+mutant: ObjectLockWORM.tla:73 '~(mode = "COMPLIANCE" /\ retainUntil > nowTime)' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[ObjectLockWORM / ComplianceRetentionNeverShortened]
+mutated line 59: /\ TRUE
+reason: Invariant ComplianceRetentionNeverShortened is violated.
+mutant: ObjectLockWORM.tla:59 'newUntil >= retainUntil' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[ObjectLockWORM / LegalHoldBlocksAllDeletes]
+mutated line 72: /\ TRUE
+reason: Invariant LegalHoldBlocksAllDeletes is violated.
+mutant: ObjectLockWORM.tla:72 '~legalHold' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[EncryptionEnvelopeAndKeyRotation / NoPlaintextShardPersisted]
+mutated line 52: /\ storedFormat' = "plaintext"
+reason: Invariant NoPlaintextShardPersisted is violated.
+mutant: EncryptionEnvelopeAndKeyRotation.tla:52 'storedFormat' = "encrypted"' -> 'storedFormat' = "plaintext"' : VIOLATION
+ABLE TO FAIL
+[EncryptionEnvelopeAndKeyRotation / TamperAlwaysRejected]
+mutated line 101: /\ IF k = storedKey /\ (sseMode = "SSE-C" \/ kid = storedKeyId)
+reason: Invariant TamperAlwaysRejected is violated.
+mutant: EncryptionEnvelopeAndKeyRotation.tla:101 'IF ~tampered /\ k = storedKey /\ (sseMode = "SSE-C" \/ kid = storedKeyId)' -> 'IF k = storedKey /\ (sseMode = "SSE-C" \/ kid = storedKeyId)' : VIOLATION
+ABLE TO FAIL
+[EncryptionEnvelopeAndKeyRotation / SsecKeyNeverPersisted]
+mutated line 68: /\ persistedCustomerKey' = k
+reason: Invariant SsecKeyNeverPersisted is violated.
+mutant: EncryptionEnvelopeAndKeyRotation.tla:68 'persistedCustomerKey' = "NONE"' -> 'persistedCustomerKey' = k' : VIOLATION
+ABLE TO FAIL
+[EncryptionEnvelopeAndKeyRotation / RotationPreservesReadability]
+mutated line 103: /\ lastDecryptVal' = "CORRUPT"
+reason: Invariant RotationPreservesReadability is violated.
+mutant: EncryptionEnvelopeAndKeyRotation.tla:103 'lastDecryptVal' = storedPlaintext' -> 'lastDecryptVal' = "CORRUPT"' : VIOLATION
+ABLE TO FAIL
+[BucketQuotaAndDeleteSafety / QuotaNeverExceeded]
+mutated line 44: IN /\ TRUE
+reason: Invariant QuotaNeverExceeded is violated.
+mutant: BucketQuotaAndDeleteSafety.tla:44 'usedBytes + delta <= HardQuota' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[BucketQuotaAndDeleteSafety / NonEmptyBucketNeverDeleted]
+mutated line 79: /\ TRUE
+reason: Invariant NonEmptyBucketNeverDeleted is violated.
+mutant: BucketQuotaAndDeleteSafety.tla:79 'LiveKeyCount = 0' -> 'TRUE' : VIOLATION
+ABLE TO FAIL
+[BucketQuotaAndDeleteSafety / QuotaLedgerMatchesLiveBytes]
+mutated line 55: /\ usedBytes' = usedBytes
+reason: Invariant QuotaLedgerMatchesLiveBytes is violated.
+mutant: BucketQuotaAndDeleteSafety.tla:55 'usedBytes' = usedBytes - objSize[k]' -> 'usedBytes' = usedBytes' : VIOLATION
+ABLE TO FAIL
+
+--- [5/5] Escape-Hatch Audit (escape-hatches.sh 4e8e6784f01e) ---
+escape hatches: 0
+
+=== ALL 6 TLA+ SPECS / 21 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 21/21 MUTANTS + 0 ESCAPE HATCHES) ===

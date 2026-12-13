@@ -1,0 +1,18 @@
+# model-check-design freeze: spec=ErasureQuorumAndHeal.tla config=ErasureQuorumAndHeal.cfg at 2026-12-13T06:38Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 7e20b457b2649ffd2485db91eb80e0fb060f5f90527a02e29f7046656bd534bb CommittedObjectAlwaysReadable
+inv 4bbc3bdeffd1c21205d43a1d6378a7a3fe72af946c8602ea163ced107f9e0b83 BitrotNeverReturnedToClient
+inv 21804ec2afa42aa013a637a4cb62eca0c0f8265610cd0c637c18f54becbd0a76 HealPreservesExactData
+inv 32760421bf3c4898d71395b5a0c9a9109d2af806727e823e4e4a253d15a625ea FailedWriteLeavesNoPartialVisible
+const Drives {d1, d2, d3, d4}
+const DataShards 2
+const ParityShards 2
+const Versions {v1, v2}
+action Done
+action DriveFail
+action DriveRecoverEmpty
+action HealDegradedDrive
+action InjectBitrot
+action PutObjectQuorum
+action ReadAndVerifyShards
+deadlock on

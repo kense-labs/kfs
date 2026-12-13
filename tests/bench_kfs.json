@@ -1,0 +1,50 @@
+{
+  "binary_bytes": 900064,
+  "binary_kib": 879.0,
+  "erasure_geometry": "RS(2+2) + Default SSE-S3 + SigV4",
+  "cold_start_ms": 9.72,
+  "idle_rss_mib": 23.08,
+  "peak_rss_mib": 25.08,
+  "put_4k_rs22_sse": {
+    "ops": 100,
+    "qps": 34.5,
+    "p50_ms": 28.968,
+    "p99_ms": 33.737
+  },
+  "get_4k_rs22_sse": {
+    "ops": 300,
+    "qps": 2861.8,
+    "p50_ms": 0.338,
+    "p99_ms": 0.435
+  },
+  "head_4k": {
+    "ops": 300,
+    "qps": 7174.8,
+    "p50_ms": 0.14,
+    "p99_ms": 0.188
+  },
+  "list_100_objs": {
+    "ops": 50,
+    "qps": 5699.5,
+    "p50_ms": 0.171,
+    "p99_ms": 0.336
+  },
+  "put_64k_rs22_sse": {
+    "ops": 40,
+    "qps": 31.4,
+    "p50_ms": 31.857,
+    "p99_ms": 37.223
+  },
+  "get_64k_rs22_sse": {
+    "ops": 100,
+    "qps": 463.2,
+    "p50_ms": 2.099,
+    "p99_ms": 3.253
+  },
+  "concurrent_4t_get_4k": {
+    "ops": 400,
+    "qps": 4416.3,
+    "p50_ms": 0.861,
+    "p99_ms": 2.139
+  }
+}
