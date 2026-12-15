@@ -618,8 +618,16 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     }
     enterprise_service::ensure_default_pool(db, pool);
 
+    var reactor: u8[>..] = [];
+    let _ = env("KFS_REACTOR",reactor);
+    let use_kboot = reactor[..] == "kboot";
+    if reactor.len > 0 && (!use_kboot || http_port <= 0 || https_port != 0 || g_require_mtls ||
+        cordis_cli::get(app,inv,F_RAFT_ID).len > 0 || cordis_cli::get(app,inv,F_RAFT_PEERS).len > 0) {
+        write_stderr("KFS_REACTOR=kboot requires single-node HTTP\n");
+        return 1;
+    }
     var http_fd: i64 = 0;
-    if http_port > 0 {
+    if http_port > 0 && !use_kboot {
         http_fd = net::listen_tcp(host, http_port);
         if http_fd <= 0 {
             write_stderr(str("fatal: failed binding S3 HTTP port ", http_port, "\n"));
@@ -671,7 +679,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         oidc_jwk_cfg: kboot_ddd::clip(oidc_jwk, 255),
         domain: kboot_ddd::clip(domain_arg, 127),
         max_qps: max_qps,
-        enable_streaming: true,
+        enable_streaming: !use_kboot,
         audit_log_path: kboot_ddd::clip(audit_log, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
         pool: pool,
@@ -689,6 +697,23 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     };
     g_server_stats = s3_router::ServerStats { .. };
 
+    if use_kboot {
+        var settings = kboot::configure("KFS",VERSION);
+        settings.host = kboot_ddd::clip(host,63);
+        settings.port = http_port;
+        let corr = kboot_ddd::correlation_new("system","lifecycle","kfs");
+        var sweep = kboot_ddd::now_ms() + tick_ms;
+        return kboot::serve_forever(settings,500) { tick, req, resp, now =>
+            if tick {
+                let _ = enterprise_service::cmd_retry_event_outbox(db,now);
+                if now >= sweep {
+                    var sum = admin_service::LifecycleSummary { .. };
+                    let _ = admin_service::cmd_run_lifecycle_sweep(db,g_server_ctx.pool,now,day_secs,corr,sum);
+                    sweep = now + tick_ms;
+                }
+            } else { s3_router::dispatch(g_server_ctx,db,req,resp,g_server_stats); }
+        };
+    }
     write_stderr(str("kfs server (", VERSION, ") ready: drives=", pool.drive_count,
         " RS(", pool.erasure.data_shards, "+", pool.erasure.parity_shards, ")",
         " raft=", if g_raft_state.enabled { g_raft_state.node_id[..] } else { "off" },
