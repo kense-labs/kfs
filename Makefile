@@ -1,4 +1,4 @@
-K ?= /Volumes/GXF-Q-8T/kense/kcl/build/k
+K ?= k
 JAVA_BIN ?= /opt/homebrew/opt/openjdk/bin
 TLA_SKILL ?= /Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design
 

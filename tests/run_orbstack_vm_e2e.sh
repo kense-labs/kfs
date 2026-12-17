@@ -14,7 +14,7 @@ echo "Target VMs:   $NODE1, $NODE2"
 # 1. Verify standalone Pure-K C source exists (regenerate if needed)
 if [[ ! -f "$ROOT/build/kfs_linux.c" ]]; then
     echo "[step] Generating standalone Pure-K C source build/kfs_linux.c ..."
-    /Volumes/GXF-Q-8T/kense/kcl/build/k --standalone -o "$ROOT/build/kfs_linux.c" "$ROOT/main.k"
+    "${K:-k}" --standalone -o "$ROOT/build/kfs_linux.c" "$ROOT/main.k"
 fi
 
 # 2. Ensure OrbStack VMs are running

@@ -3,5 +3,6 @@ import os;
 import src.interfaces.cli;
 
 fn main() {
-    exit(cli::main_cli() as! i32);
+    let argv = args();
+    exit(cli::main_cli(argv[..]) as! i32);
 }

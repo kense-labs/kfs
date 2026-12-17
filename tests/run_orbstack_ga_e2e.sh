@@ -13,7 +13,7 @@ echo "=== KFS v2.5.0-GA Enterprise 3-VM OrbStack Native Linux E2E Suite ==="
 echo "========================================================================"
 
 if [[ ! -f "$ROOT/build/kfs_linux.c" ]]; then
-    /Volumes/GXF-Q-8T/kense/kcl/build/k --standalone -o "$ROOT/build/kfs_linux.c" "$ROOT/main.k"
+    "${K:-k}" --standalone -o "$ROOT/build/kfs_linux.c" "$ROOT/main.k"
 fi
 
 "$ORBCTL" list

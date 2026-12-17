@@ -860,7 +860,7 @@ fn cmd_admin_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     return cordis_cli::USAGE_ERROR;
 }
 
-fn main_cli() -> i64 {
+fn main_cli(argv: const u8[:][:]) -> i64 {
     let commands = [
         cordis_cli::Command { name: "kfs", summary: "Pure-K High-Assurance S3 Object Storage (RS Erasure Coding + TLS 1.3 + TLA+ Verified).", require_subcommand: true },
         cordis_cli::Command { name: "server", summary: "Run the KFS S3 + Admin + Console server." },
@@ -878,7 +878,6 @@ fn main_cli() -> i64 {
         cordis_cli::Command { name: "version", summary: "Print KFS version and architecture info." },
     ];
     var app = cordis_cli::App { commands: commands[..], flags: CLI_FLAGS[..], version: VERSION };
-    let argv = args();
     var inv = cordis_cli::Invocation {};
     if !cordis_cli::parse(app, argv[1..], inv) { return cordis_cli::report(app, inv); }
     if inv.action != cordis_cli::EXECUTE { return cordis_cli::render_action(app, inv); }
